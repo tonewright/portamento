@@ -76,17 +76,19 @@ impl Processor for Portable {
     #[inline(always)]
     fn places(mut at: u32, components: u32, bits: [u8; WIDTH], raw_mark: u8) -> Places {
         let (mut first, mut raw, mut powers) = ([0; WIDTH], 0, Eight([1.0; WIDTH]));
+        let mut packed = [0; WIDTH];
         for (n, bits) in bits.into_iter().enumerate() {
             first[n] = at;
             if bits == raw_mark {
                 raw |= 1 << n;
                 at = at.wrapping_add(components * bits::WHOLE);
-            } else {
-                powers.0[n] = (1u32 << (bits % 32)) as f32;
+            } else if u32::from(bits) <= bits::MOST {
+                packed[n] = bits;
+                powers.0[n] = (1u32 << bits) as f32;
                 at = at.wrapping_add(components * u32::from(bits));
             }
         }
-        Places { at: first, end: at, raw, powers }
+        Places { at: first, end: at, bits: packed, raw, powers }
     }
 
     #[inline(always)]

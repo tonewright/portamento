@@ -34,3 +34,17 @@ impl<'a> Bytes<'a> {
 pub(crate) fn floats(bytes: &[u8]) -> impl ExactSizeIterator<Item = f32> + '_ {
     bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
+
+/// Up to four floats, with zeros after them.
+#[inline(always)]
+pub(crate) fn row(bytes: &[u8]) -> [f32; 4] {
+    let whole = |bytes: &[u8; 16]| std::array::from_fn(|n| f32::from_bits(u32::from_le_bytes([bytes[n * 4], bytes[n * 4 + 1], bytes[n * 4 + 2], bytes[n * 4 + 3]])));
+    match bytes.first_chunk() {
+        Some(bytes) => whole(bytes),
+        None => {
+            let mut padded = [0; 16];
+            padded[..bytes.len()].copy_from_slice(bytes);
+            whole(&padded)
+        }
+    }
+}

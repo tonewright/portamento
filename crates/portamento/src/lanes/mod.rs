@@ -65,9 +65,12 @@ pub(crate) struct Places {
     pub at: [u32; WIDTH],
     /// The first bit after them.
     pub end: u32,
+    /// The bits of each one's components: none for whole floats, and none for a number no version packs with, which only a
+    /// damaged file has.
+    pub bits: [u8; WIDTH],
     /// A bit for each that is whole floats.
     pub raw: u8,
-    /// Two to the power of the bits of each one's components, and one for whole floats.
+    /// Two to the power of those bits.
     pub powers: Eight,
 }
 

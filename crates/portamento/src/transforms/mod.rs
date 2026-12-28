@@ -5,7 +5,7 @@ mod sections;
 
 pub use player::Player;
 
-use crate::bytes::{floats, Bytes};
+use crate::bytes::{row, Bytes};
 use crate::lanes::{Baseline, Eight, Lanes, Processor, WIDTH};
 use crate::packed::{with_w, Range};
 use crate::timeline::{Layout, Timeline};
@@ -95,7 +95,7 @@ impl<'a> Transforms<'a> {
         let mut still = vec![at_rest; header.tracks];
         let mut moving = Vec::with_capacity(fields.moving.iter().sum::<usize>().min(header.tracks * parts));
         let mut constants = Constants { rest: source.from(fields.constants)?.0, rotations };
-        let mut constant = Vec::new();
+        let mut constant = Vec::with_capacity(header.tracks);
         for (part, kinds) in kinds.chunks_exact(words * 4).enumerate() {
             let before = moving.len();
             constant.clear();
@@ -133,7 +133,6 @@ impl<'a> Transforms<'a> {
             samples_at: |data| sections.samples_at(data, fields.segments > 1),
         };
         let timeline = Timeline::read(&header, source.0, &layout, database)?;
-        sections.check(&timeline, header.version.raw_mark())?;
         Ok(Self { header, still, moving, sections, ranges, timeline: Some(timeline) })
     }
 
@@ -170,10 +169,10 @@ impl Constants<'_> {
     fn place(&mut self, part: usize, tracks: &[u32], out: &mut [Transform]) -> Result<(), Error> {
         if part > 0 {
             let values = self.take(tracks.len() * 12)?;
-            for (track, value) in tracks.iter().zip(values.as_chunks::<12>().0) {
+            for (track, value) in tracks.iter().zip(values.chunks_exact(12)) {
                 let out = &mut out[*track as usize];
                 let to = if part == 1 { &mut out.translation } else { &mut out.scale };
-                let [x, y, z] = [0, 4, 8].map(|n| f32::from_le_bytes([value[n], value[n + 1], value[n + 2], value[n + 3]]));
+                let [x, y, z, _] = row(value);
                 *to = [x, y, z];
             }
             return Ok(());
@@ -182,7 +181,7 @@ impl Constants<'_> {
         let values = self.take(tracks.len() * if whole { 16 } else { 12 })?;
         if whole {
             for (track, value) in tracks.iter().zip(values.chunks_exact(16)) {
-                out[*track as usize].rotation.iter_mut().zip(floats(value)).for_each(|(to, value)| *to = value);
+                out[*track as usize].rotation = row(value);
             }
             return Ok(());
         }
@@ -190,8 +189,8 @@ impl Constants<'_> {
             // One component of up to four tracks at a time.
             let mut components = [Eight::default(); 3];
             for (half, four) in values.chunks(4 * 12).enumerate() {
-                for (eight, row) in components.iter_mut().zip(four.chunks_exact(four.len() / 3)) {
-                    eight.0[half * 4..].iter_mut().zip(floats(row)).for_each(|(lane, value)| *lane = value);
+                for (eight, bytes) in components.iter_mut().zip(four.chunks_exact(four.len() / 3)) {
+                    eight.0[half * 4..][..4].copy_from_slice(&row(bytes));
                 }
             }
             let rotations = Baseline::transposed(with_w(components.map(Lanes::<Baseline>::of)));

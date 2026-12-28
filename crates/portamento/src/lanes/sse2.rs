@@ -92,15 +92,17 @@ impl Processor for Sse2 {
     #[inline(always)]
     fn places(at: u32, components: u32, bits: [u8; WIDTH], raw_mark: u8) -> Places {
         let [low, high] = widened(bits);
-        let (first_low, middle, raw_low, powers_low) = places(at, components, low, raw_mark);
-        let (first_high, end, raw_high, powers_high) = places(middle, components, high, raw_mark);
+        let low = places(at, components, low, raw_mark);
+        let high = places(low.end, components, high, raw_mark);
         let mut at = [0; WIDTH];
-        // SAFETY: both halves are inside the eight numbers, which can lie anywhere.
-        unsafe {
-            _mm_storeu_si128(at.as_mut_ptr().cast(), first_low);
-            _mm_storeu_si128(at.as_mut_ptr().add(4).cast(), first_high);
-        }
-        Places { at, end, raw: raw_low | raw_high << 4, powers: store([powers_low, powers_high]) }
+        // SAFETY: both halves are inside the eight numbers, which can lie anywhere, and x86-64 has SSE2.
+        let bits = unsafe {
+            _mm_storeu_si128(at.as_mut_ptr().cast(), low.first);
+            _mm_storeu_si128(at.as_mut_ptr().add(4).cast(), high.first);
+            let words = _mm_packs_epi32(low.bits, high.bits);
+            _mm_cvtsi128_si64(_mm_packus_epi16(words, words)).to_le_bytes()
+        };
+        Places { at, end: high.end, bits, raw: low.raw | high.raw << 4, powers: store([low.powers, high.powers]) }
     }
 
     #[inline(always)]
@@ -126,13 +128,22 @@ fn widened(bytes: [u8; WIDTH]) -> [__m128i; 2] {
     }
 }
 
-/// The parts of [`Places`] for four values.
+/// Half of [`Places`].
+struct Four {
+    first: __m128i,
+    end: u32,
+    bits: __m128i,
+    raw: u8,
+    powers: __m128,
+}
+
 #[inline(always)]
-fn places(at: u32, components: u32, bits: __m128i, raw_mark: u8) -> (__m128i, u32, u8, __m128) {
+fn places(at: u32, components: u32, bits: __m128i, raw_mark: u8) -> Four {
     // SAFETY: x86-64 has SSE2.
     unsafe {
         let raw = _mm_cmpeq_epi32(bits, _mm_set1_epi32(i32::from(raw_mark)));
-        let packed = _mm_andnot_si128(raw, bits);
+        let unpacked = _mm_or_si128(raw, _mm_cmpgt_epi32(bits, _mm_set1_epi32(bits::MOST as i32)));
+        let packed = _mm_andnot_si128(unpacked, bits);
         // The exponent of a float is offset by 127, and is above the 23 bits that follow the point.
         let powers = _mm_slli_epi32::<23>(_mm_add_epi32(packed, _mm_set1_epi32(127)));
         let of_one = _mm_or_si128(packed, _mm_and_si128(raw, _mm_set1_epi32(bits::WHOLE as i32)));
@@ -143,6 +154,7 @@ fn places(at: u32, components: u32, bits: __m128i, raw_mark: u8) -> (__m128i, u3
         let sums = _mm_add_epi32(pairs, _mm_slli_si128::<8>(pairs));
         let first = _mm_add_epi32(_mm_set1_epi32(at as i32), _mm_slli_si128::<4>(sums));
         let end = at.wrapping_add(_mm_cvtsi128_si32(_mm_shuffle_epi32::<0b11>(sums)) as u32);
-        (first, end, _mm_movemask_ps(_mm_castsi128_ps(raw)) as u8, _mm_castsi128_ps(powers))
+        let raw = _mm_movemask_ps(_mm_castsi128_ps(raw)) as u8;
+        Four { first, end, bits: packed, raw, powers: _mm_castsi128_ps(powers) }
     }
 }

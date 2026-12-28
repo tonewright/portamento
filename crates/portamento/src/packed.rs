@@ -3,7 +3,7 @@
 //! The loops here are written out: at this width `array::map` is called rather than inlined.
 
 use crate::bits;
-use crate::bytes::floats;
+use crate::bytes::row;
 use crate::lanes::{Eight, Lanes, Processor, WIDTH};
 
 /// The `x`, `y`, `z` and `w` of eight vectors.
@@ -41,21 +41,17 @@ impl Range<3> {
     /// tracks at a time, or one track at a time.
     pub fn read(bytes: &[u8], by_component: bool) -> Self {
         let mut range = Self::default();
-        let mut parts = range.min.iter_mut().chain(&mut range.extent);
         if by_component {
-            let mut fours = bytes.chunks(4 * 24);
-            let (low, high) = (fours.next().unwrap_or_default(), fours.next().unwrap_or_default());
-            for (n, eight) in parts.enumerate() {
-                for (half, four) in eight.0.chunks_exact_mut(4).zip([low, high]) {
-                    let row = four.len() / 6;
-                    half.iter_mut().zip(floats(&four[n * row..][..row])).for_each(|(lane, value)| *lane = value);
-                }
+            for (half, four) in bytes.chunks(4 * 24).enumerate() {
+                let rows = range.min.iter_mut().chain(&mut range.extent).zip(four.chunks_exact(four.len() / 6));
+                rows.for_each(|(eight, bytes)| eight.0[half * 4..][..4].copy_from_slice(&row(bytes)));
             }
         } else {
-            let parts: [&mut Eight; 6] = std::array::from_fn(|_| parts.next().expect("three least values and three extents"));
             for (n, track) in bytes.chunks_exact(24).enumerate() {
-                for (c, value) in floats(track).enumerate() {
-                    parts[c].0[n] = value;
+                let ([x, y, z, to_x], [to_y, to_z, ..]) = (row(track), row(&track[16..]));
+                for (c, (min, extent)) in [(x, to_x), (y, to_y), (z, to_z)].into_iter().enumerate() {
+                    range.min[c].0[n] = min;
+                    range.extent[c].0[n] = extent;
                 }
             }
         }
@@ -71,7 +67,7 @@ impl<const C: usize> Pack<C> {
         let places = P::places(at, C as u32, bits, raw_mark);
         let most = Lanes::<P>::of(places.powers) - Lanes::splat(1.0);
         let scale = (Lanes::splat(1.0) / most).or_where(most.is_zero(), Lanes::splat(0.0));
-        (self.at, self.bits, self.raw, self.scale) = (places.at, bits, places.raw, scale.0);
+        (self.at, self.bits, self.raw, self.scale) = (places.at, places.bits, places.raw, scale.0);
         places.end
     }
 

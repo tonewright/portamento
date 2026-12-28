@@ -106,20 +106,6 @@ impl Sections {
         Ok(ranges)
     }
 
-    /// That every track of every segment is packed with a number of bits there can be.
-    pub fn check(&self, timeline: &Timeline, raw_mark: u8) -> Result<(), Error> {
-        let known = |bits: &[u8]| bits.iter().all(|bits| u32::from(*bits) <= bits::MOST || *bits == raw_mark);
-        // What fills up the last four rotations is not a track, and can hold anything.
-        let rotations = if self.parts[0].packed { self.parts[0].tracks } else { 0 };
-        for segment in &timeline.segments {
-            let formats = Bytes(timeline.bytes).slice(segment.data, self.packed())?;
-            if !known(&formats[..rotations]) || !known(&formats[self.slots(0)..]) {
-                return Err(Error::Inconsistent("a track is packed with an impossible number of bits"));
-            }
-        }
-        Ok(())
-    }
-
     /// How every eight tracks are packed in one segment.
     pub fn packs(&self, timeline: &Timeline, segment: usize, raw_mark: u8, out: &mut [Pack<3>]) {
         best(Prepare { sections: self, timeline, segment: &timeline.segments[segment], raw_mark, out });

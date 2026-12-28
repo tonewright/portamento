@@ -5,7 +5,7 @@ use crate::bytes::{floats, Bytes};
 use crate::lanes::{Baseline, Eight, Lanes, WIDTH};
 use crate::packed::{Pack, Range};
 use crate::timeline::{Key, Layout, Recent, Span, Timeline};
-use crate::{Database, Error, Header, Kind, Version};
+use crate::{Database, Error, Header, Kind};
 
 /// A clip of float tracks, read and checked, whose samples are still packed.
 #[derive(Debug)]
@@ -91,7 +91,7 @@ impl<'a> Floats<'a> {
         let mut at = 0;
         for (out, named) in out.iter_mut().zip(named[..self.moving.len()].chunks(WIDTH)) {
             let bits = std::array::from_fn(|n| {
-                named.get(n).map_or(0, |named| rates.map_or(*named, |rates| rates[usize::from(*named)]))
+                named.get(n).map_or(0, |named| rates.map_or(*named, |rates| rates.get(usize::from(*named)).copied().unwrap_or(0)))
             });
             at = out.set::<Baseline>(at, bits, bits::WHOLE as u8);
         }
@@ -104,11 +104,13 @@ fn whole<'a>(header: &Header, source: Bytes<'a>, width: usize) -> Result<Parts<'
     let named = source.slice(named as usize, header.tracks)?;
     let rates = header.version.rates();
     let mut still = vec![0.0; header.tracks * width];
-    let (mut moving, mut fixed, mut limits) = (Vec::new(), Vec::new(), Vec::new());
+    let values = still.len();
+    let (mut moving, mut fixed, mut limits) = (Vec::with_capacity(values), Vec::with_capacity(values), Vec::with_capacity(values));
     let mut constants = Values(source.from(constants as usize)?.0);
     let mut ranges = Values(source.from(ranges as usize)?.0);
     for (track, named) in named.iter().enumerate() {
-        let bits = *rates.get(usize::from(*named)).ok_or(IMPOSSIBLE)?;
+        let bits = rates.get(usize::from(*named)).copied();
+        let bits = bits.ok_or(Error::Inconsistent("a track is packed with an impossible number of bits"))?;
         let of_track = track * width..(track + 1) * width;
         if bits == 0 {
             still[of_track].iter_mut().zip(constants.take(width)?).for_each(|(to, value)| *to = value);
@@ -141,7 +143,7 @@ fn split<'a>(header: &Header, source: Bytes<'a>, database: Option<&Database<'a>>
         (0..16).map(move |n| word >> (30 - 2 * n) & 3)
     });
     let mut still = vec![0.0; header.tracks];
-    let (mut moving, mut limits) = (Vec::new(), Vec::new());
+    let (mut moving, mut limits) = (Vec::with_capacity(header.tracks), Vec::with_capacity(header.tracks));
     let mut constants = Values(source.from(constants)?.0);
     let mut ranges = Values(source.from(ranges)?.0);
     for (track, (to, kind)) in still.iter_mut().zip(kinds).enumerate() {
@@ -161,16 +163,8 @@ fn split<'a>(header: &Header, source: Bytes<'a>, database: Option<&Database<'a>>
     let samples_at = |data: usize| data.saturating_add(formats).next_multiple_of(4);
     let layout = Layout { segments, firsts: SIZE, headers, database: database_row, samples_at };
     let timeline = Timeline::read(header, source.0, &layout, database)?;
-    let rates = Version::HOYO.rates().len();
-    for segment in &timeline.segments {
-        if !source.slice(segment.data, moving.len())?.iter().all(|named| usize::from(*named) < rates) {
-            return Err(IMPOSSIBLE);
-        }
-    }
     Ok(Parts { still, moving, ranges: by_eights(&limits), formats: Formats::BySegment, timeline })
 }
-
-const IMPOSSIBLE: Error = Error::Inconsistent("a track is packed with an impossible number of bits");
 
 fn by_eights(limits: &[[f32; 2]]) -> Vec<Range<1>> {
     let eight = |limits: &[[f32; 2]]| {
