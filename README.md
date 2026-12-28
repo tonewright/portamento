@@ -21,8 +21,8 @@ Many Unreal and Unity games compress their animations with the [Animation Compre
 Library](https://github.com/nfrechette/acl) (ACL). Portamento reads those clips, and gives the pose of every bone at any
 time.
 
-- **Fast.** It plays clips [4.7 to 6.9 times as fast](#performance) as the original C++ decoder, jumps about in them twice
-  as fast, and opens them 1.2 to 1.4 times as fast.
+- **Fast.** It plays clips [4.3 to 6.5 times as fast](#performance) as the original C++ decoder, jumps about in them twice
+  as fast, and opens them 1.1 to 1.3 times as fast.
 - **Exact.** Every value has the original's bits, compared over 27 million of them, but in [the clips that the original
   misreads](docs/DESIGN.md#exactness).
 - **Safe with untrusted files.** A damaged file gives an error or a wrong pose, never a crash. Every reader is fuzzed.
@@ -39,8 +39,8 @@ Before 1.0 any minor version may change the interface, and the [changelog](CHANG
 not on crates.io. It needs Rust 1.88 or later and a 64-bit system. It uses AVX2 where the processor has it, and gives the
 same bits where it does not.
 
-It needs the compiler's optimisations: it is seven times slower when built for size, and over a hundred times slower with
-none. If your program is built in such a way, add this to the `Cargo.toml` of your workspace:
+It needs the compiler's optimisations: it is three times slower when built for size, and about a hundred times slower
+with none. If your program is built in such a way, add this to the `Cargo.toml` of your workspace:
 
 ```toml
 [profile.dev.package.portamento]
@@ -131,12 +131,12 @@ Nanoseconds for each bone of each pose, on one thread. Lower is better.
 
 | Work | Game | Portamento | Original, C++ with AVX2 |
 | :--- | :--- | ---: | ---: |
-| Play at 60 poses a second | Wuthering Waves | **1.8** | 12.1 |
-| | Zenless Zone Zero | **2.8** | 13.0 |
-| Jump to scattered times | Wuthering Waves | **5.4** | 12.1 |
-| | Zenless Zone Zero | **6.2** | 12.5 |
-| Open a clip and take one pose | Wuthering Waves | **11.7** | 15.9 |
-| | Zenless Zone Zero | **18.5** | 22.4 |
+| Play at 60 poses a second | Wuthering Waves | **1.9** | 12.6 |
+| | Zenless Zone Zero | **3.0** | 12.7 |
+| Jump to scattered times | Wuthering Waves | **5.8** | 12.5 |
+| | Zenless Zone Zero | **6.7** | 12.9 |
+| Open a clip and take one pose | Wuthering Waves | **11.5** | 15.5 |
+| | Zenless Zone Zero | **22.1** | 24.6 |
 
 Portamento is fastest when a clip plays, as it keeps the samples around the last pose. [Benchmarks](docs/BENCHMARKS.md)
 says how this was measured, and how to measure your own clips.

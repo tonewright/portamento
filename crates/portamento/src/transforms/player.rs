@@ -132,17 +132,25 @@ impl Work for Blend<'_> {
                 out[*track as usize].rotation = rotation;
             }
         }
-        let mut vectors = |tracks: &[u32], part: fn(&mut Transform) -> &mut [f32; 3]| {
-            for (tracks, (first, second)) in tracks.chunks(WIDTH).zip(samples.by_ref()) {
-                let first = held::<P>(*first);
-                let between = if still { unblended(first) } else { between_vectors(first, held(*second), alpha) };
-                for (track, [x, y, z, _]) in tracks.iter().zip(P::transposed(stored(between))) {
-                    *part(&mut out[*track as usize]) = [x, y, z];
-                }
-            }
-        };
-        vectors(moved, |transform| &mut transform.translation);
-        vectors(scaled, |transform| &mut transform.scale);
+        blend_vectors(moved, samples.by_ref(), alpha, still, |track, vector| out[track].translation = vector);
+        blend_vectors(scaled, samples, alpha, still, |track, vector| out[track].scale = vector);
+    }
+}
+
+#[inline(always)]
+fn blend_vectors<'a, P: Processor>(
+    tracks: &[u32],
+    samples: impl Iterator<Item = (&'a Vectors, &'a Vectors)>,
+    alpha: Lanes<P>,
+    still: bool,
+    mut set: impl FnMut(usize, [f32; 3]),
+) {
+    for (tracks, (first, second)) in tracks.chunks(WIDTH).zip(samples) {
+        let first = held::<P>(*first);
+        let between = if still { unblended(first) } else { between_vectors(first, held(*second), alpha) };
+        for (track, [x, y, z, _]) in tracks.iter().zip(P::transposed(stored(between))) {
+            set(*track as usize, [x, y, z]);
+        }
     }
 }
 

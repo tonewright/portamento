@@ -243,27 +243,34 @@ fn fill<P: Processor, const BY_FOURS: bool>(out: &mut [Pack<3>], mut at: u32, fo
 /// stored one component of four tracks at a time, or one track at a time.
 #[inline(always)]
 fn segment_range<P: Processor, const BY_FOURS: bool>(ranges: &[u8], formats: [u8; WIDTH]) -> Range<3> {
-    let rows: [Lanes<P>; LIMITS] = if BY_FOURS {
+    let mut bytes = [[0; WIDTH]; LIMITS];
+    if BY_FOURS {
         let fours = ranges.as_chunks::<4>().0;
         let low: &[[u8; 4]; LIMITS] = fours.first_chunk().unwrap_or(&[[0; 4]; LIMITS]);
         let high: &[[u8; 4]; LIMITS] = fours.last_chunk().unwrap_or(low);
-        std::array::from_fn(|n| {
-            let halves = u64::from(u32::from_le_bytes(low[n])) | u64::from(u32::from_le_bytes(high[n])) << 32;
-            Lanes::from_bytes(halves.to_le_bytes())
-        })
+        for n in 0..LIMITS {
+            bytes[n] = (u64::from(u32::from_le_bytes(low[n])) | u64::from(u32::from_le_bytes(high[n])) << 32).to_le_bytes();
+        }
     } else {
-        let tracks = ranges.as_chunks::<LIMITS>().0;
-        std::array::from_fn(|row| Lanes::from_bytes(std::array::from_fn(|n| tracks.get(n).map_or(0, |track| track[row]))))
-    };
+        for (n, track) in ranges.as_chunks::<LIMITS>().0.iter().enumerate().take(WIDTH) {
+            for row in 0..LIMITS {
+                bytes[row][n] = track[row];
+            }
+        }
+    }
+    let mut rows = [Lanes::<P>::splat(0.0); LIMITS];
+    for n in 0..LIMITS {
+        rows[n] = Lanes::from_bytes(bytes[n]);
+    }
     // A track that holds still in the segment has its value here instead, in two bytes a component.
     let still = Lanes::from_bytes(formats).is_zero();
-    let value = |c: usize| {
-        let (high, low) = if BY_FOURS { (rows[c * 2], rows[c * 2 + 1]) } else { (rows[c * 2 + 1], rows[c * 2]) };
-        (high * Lanes::splat(256.0) + low) * Lanes::splat(1.0 / f32::from(u16::MAX))
-    };
     let byte = Lanes::splat(1.0 / f32::from(u8::MAX));
-    Range {
-        min: std::array::from_fn(|c| (rows[c] * byte).or_where(still, value(c)).0),
-        extent: std::array::from_fn(|c| (rows[c + 3] * byte).or_where(still, Lanes::splat(0.0)).0),
+    let mut range = Range::default();
+    for c in 0..3 {
+        let (high, low) = if BY_FOURS { (rows[c * 2], rows[c * 2 + 1]) } else { (rows[c * 2 + 1], rows[c * 2]) };
+        let value = (high * Lanes::splat(256.0) + low) * Lanes::splat(1.0 / f32::from(u16::MAX));
+        range.min[c] = (rows[c] * byte).or_where(still, value).0;
+        range.extent[c] = (rows[c + 3] * byte).or_where(still, Lanes::splat(0.0)).0;
     }
+    range
 }

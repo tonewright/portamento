@@ -10,14 +10,14 @@ HoYoverse's version and a database. The figures are nanoseconds for each bone of
 
 | Work | Clips | Portamento | Original, AVX2 | Original, SSE2 | Times faster than AVX2 |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| Play | Wuthering Waves | 1.8 | 12.1 | 13.1 | 6.9 |
-| Play | Zenless Zone Zero | 2.8 | 13.0 | 14.3 | 4.7 |
-| Every sample | Wuthering Waves | 2.5 | 12.2 | 13.3 | 4.9 |
-| Every sample | Zenless Zone Zero | 2.8 | 12.6 | 13.9 | 4.6 |
-| Seek | Wuthering Waves | 5.4 | 12.1 | 13.2 | 2.3 |
-| Seek | Zenless Zone Zero | 6.2 | 12.5 | 13.9 | 2.0 |
-| Open | Wuthering Waves | 11.7 | 15.9 | 17.5 | 1.4 |
-| Open | Zenless Zone Zero | 18.5 | 22.4 | 23.1 | 1.2 |
+| Play | Wuthering Waves | 1.9 | 12.6 | 13.6 | 6.5 |
+| Play | Zenless Zone Zero | 3.0 | 12.7 | 14.0 | 4.3 |
+| Every sample | Wuthering Waves | 2.6 | 12.7 | 13.7 | 4.8 |
+| Every sample | Zenless Zone Zero | 2.9 | 12.8 | 14.0 | 4.4 |
+| Seek | Wuthering Waves | 5.8 | 12.5 | 13.5 | 2.2 |
+| Seek | Zenless Zone Zero | 6.7 | 12.9 | 14.1 | 1.9 |
+| Open | Wuthering Waves | 11.5 | 15.5 | 16.3 | 1.3 |
+| Open | Zenless Zone Zero | 22.1 | 24.6 | 25.4 | 1.1 |
 
 | Work | What it includes |
 | :--- | :--- |
@@ -40,7 +40,7 @@ original takes.
   core at high priority, and the programs took turns.
 - Each figure is the median of seven turns, and a turn the least of three passes over all the clips, or of forty for
   *open*.
-- Portamento was built with Rust 1.95, and picks AVX2 by itself. The original is ACL 2.1.0 with HoYoverse's changes and
+- Portamento was built with Rust 1.95 and Cargo's own release profile, and picks AVX2 by itself. The original is ACL 2.1.0 with HoYoverse's changes and
   RTM 2.3.1, with its default settings, built by Visual Studio 2022 with `/O2 /Ob3`, once with `/arch:AVX2` and once
   without. Its clips' versions were left open, as one program had to read both games.
 
