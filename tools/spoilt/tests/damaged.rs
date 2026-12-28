@@ -25,6 +25,7 @@ fn buffers(name: &str, seed: &[u8]) -> Vec<usize> {
         return vec![0];
     }
     let size = |at: usize| u32::from_le_bytes(seed[at..][..4].try_into().unwrap()) as usize;
+    // Two sizes come first, in a word each.
     vec![0, 8, 8 + size(0), 8 + size(0) + size(4)]
 }
 

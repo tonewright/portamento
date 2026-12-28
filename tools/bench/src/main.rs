@@ -23,6 +23,7 @@ fn main() -> ExitCode {
     };
     match args[..] {
         ["compare", pack, poses] => {
+            // A difference is told from a mistake in the arguments, which gives 1.
             if compare(&clips::clips(&read(pack)), &read(poses)) { ExitCode::SUCCESS } else { ExitCode::from(2) }
         }
         [mode @ ("open" | "every" | "play" | "seek"), pack, ref passes @ ..] => {
@@ -199,7 +200,7 @@ fn time(mode: &str, clips: &[clips::Clip], passes: usize) {
                         _ => {
                             // The high 24 bits of a linear congruential generator, as a part of the duration.
                             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                            duration * (seed >> 8) as f32 / 16_777_216.0
+                            duration * (seed >> 8) as f32 / (1 << 24) as f32
                         }
                     };
                     player.pose(clip, time, &mut pose);

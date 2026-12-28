@@ -61,7 +61,15 @@ Before you change something:
 - **Fix the cause where it is.** If a change only hides a problem, say so.
 - **Few dependencies.** A commit that adds one says what it saves.
 - **Comments document the public API**: what an item does and when it fails, never its signature again. Private code has
-  one where the code cannot show a fact of the format, a hazard, or [what a number means](AGENTS.md#numbers-in-code).
+  one where the code cannot show a fact of the format, a hazard, or what a number means.
+- **No magic numbers, but not every number is one.** If a reader cannot tell what a number means from its line, give
+  it a named constant. If it is used once and a name would say no more than a few words, put a short comment beside it
+  instead.
+  - **Needs one:** a limit, a threshold, a buffer's size, a tuned value, and a format's offset, size, mask, flag or
+    version. The comment on a value that somebody chose says why that value.
+  - **Needs none:** 0 and 1, a half or a double, bits in a byte, a type's size beside that type, a number that a
+    variable, a field or an error already names, and test data.
+  - A number that must be the same in two places is one constant.
 - **Never run `cargo fmt`.** The code is formatted by hand.
 
 **Tests**

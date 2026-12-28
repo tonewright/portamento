@@ -145,6 +145,9 @@ struct player {
 };
 
 // `tools/clips` says how the file is laid out. The original wants its buffers at multiples of 16.
+// The original reads whole vectors, and so some bytes past the end of a buffer.
+constexpr size_t past_the_end = 64;
+
 std::vector<clip> read(const char* path) {
 	std::FILE* file = std::fopen(path, "rb");
 	if (file == nullptr) fail("the file of clips cannot be read");
@@ -152,10 +155,10 @@ std::vector<clip> read(const char* path) {
 	const size_t size = size_t(_ftelli64(file));
 	_fseeki64(file, 0, SEEK_SET);
 	// It is kept until the program ends.
-	uint8_t* bytes = static_cast<uint8_t*>(_aligned_malloc(size + 64, 64));
+	uint8_t* bytes = static_cast<uint8_t*>(_aligned_malloc(size + past_the_end, 64));
 	if (bytes == nullptr || std::fread(bytes, 1, size, file) != size) fail("the file of clips cannot be read");
 	std::fclose(file);
-	std::memset(bytes + size, 0, 64);
+	std::memset(bytes + size, 0, past_the_end);
 
 	uint32_t count;
 	std::memcpy(&count, bytes + 4, 4);
@@ -194,6 +197,7 @@ void dump(const std::vector<clip>& clips, const char* path) {
 			++refused;
 			continue;
 		}
+		// Ten floats a bone: its rotation, its translation and its scale.
 		const uint32_t sizes[] = { player.bones() * 10, player.values(), uint32_t(std::size(parts)) };
 		write(sizes, 3);
 		for (float part : parts) {
@@ -210,17 +214,20 @@ void dump(const std::vector<clip>& clips, const char* path) {
 	std::printf("%zu clips, %d not opened\n", clips.size(), refused);
 }
 
-// The numbers here are as in `tools/bench`: sixty poses a second, and the same scattered times.
+// These and the numbers of `seek` are as in `tools/bench`.
+constexpr float poses_a_second = 60.0F;
+constexpr float first_time = 0.1F;
+
 uint64_t play(player& player, const std::string& mode) {
 	const uint32_t samples = player.any().get_num_samples_per_track();
 	const float rate = player.any().get_sample_rate(), duration = player.any().get_finite_duration(sample_looping_policy::clamp);
-	const uint32_t poses = mode == "every" ? samples : std::max(1U, uint32_t(duration * 60.0F));
+	const uint32_t poses = mode == "every" ? samples : std::max(1U, uint32_t(duration * poses_a_second));
 	uint32_t seed = 1;
 	for (uint32_t n = 0; n < poses; ++n) {
-		float time = float(n) / (mode == "every" ? rate : 60.0F);
+		float time = float(n) / (mode == "every" ? rate : poses_a_second);
 		if (mode == "seek") {
 			seed = seed * 1664525 + 1013904223;
-			time = duration * float(seed >> 8) / 16777216.0F;
+			time = duration * float(seed >> 8) / float(1 << 24);
 		}
 		player.pose(time, bones.data(), values.data());
 	}
@@ -242,7 +249,7 @@ void time(const std::vector<clip>& clips, const std::string& mode, int passes) {
 			for (const clip& one : clips) {
 				player player;
 				if (!player.open(one)) continue;
-				player.pose(0.1F, bones.data(), values.data());
+				player.pose(first_time, bones.data(), values.data());
 				done += player.bones();
 			}
 		} else {

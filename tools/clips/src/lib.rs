@@ -6,6 +6,8 @@
 //! It is `PACK`, their count, then for each clip four sizes (transforms, floats, database, its samples), the length of its
 //! name, the name, and the four parts at multiples of 16 from the file's start.
 
+const WORD: usize = 4;
+
 /// Clips of made-up motion, compressed by `tools/original/make.cpp`.
 pub const MADE: &[u8] = include_bytes!("../made.pack");
 
@@ -38,11 +40,11 @@ pub type Poses = Vec<Vec<f32>>;
 /// If `bytes` is not a whole pack.
 pub fn clips(bytes: &[u8]) -> Vec<Clip<'_>> {
     assert!(bytes.starts_with(b"PACK"), "not a pack of clips");
-    let mut at = 8;
-    (0..number(bytes, 4))
+    let mut at = 2 * WORD;
+    (0..number(bytes, WORD))
         .map(|_| {
-            let sizes: [usize; 5] = std::array::from_fn(|n| number(bytes, at + n * 4));
-            at += 20;
+            let sizes: [usize; 5] = std::array::from_fn(|n| number(bytes, at + n * WORD));
+            at += 5 * WORD;
             let name = std::str::from_utf8(&bytes[at..at + sizes[4]]).expect("a name is text");
             at += sizes[4];
             let [transforms, floats, database, bulk] = std::array::from_fn(|n| {
@@ -66,11 +68,11 @@ pub fn poses(bytes: &[u8]) -> impl Iterator<Item = Poses> + '_ {
         if at == bytes.len() {
             return None;
         }
-        let [transforms, floats, count] = std::array::from_fn(|n| number(bytes, at + n * 4));
-        at += 12;
+        let [transforms, floats, count] = std::array::from_fn(|n| number(bytes, at + n * WORD));
+        at += 3 * WORD;
         let row = |_| {
-            let size = (1 + transforms + floats) * 4;
-            let row = bytes[at..at + size].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            let size = (1 + transforms + floats) * WORD;
+            let row = bytes[at..at + size].chunks_exact(WORD).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
             at += size;
             row
         };
@@ -79,5 +81,5 @@ pub fn poses(bytes: &[u8]) -> impl Iterator<Item = Poses> + '_ {
 }
 
 fn number(bytes: &[u8], at: usize) -> usize {
-    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes")) as usize
+    u32::from_le_bytes(bytes[at..at + WORD].try_into().expect("four bytes")) as usize
 }

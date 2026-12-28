@@ -243,16 +243,16 @@ fn fill<P: Processor, const BY_FOURS: bool>(out: &mut [Pack<3>], mut at: u32, fo
 /// stored one component of four tracks at a time, or one track at a time.
 #[inline(always)]
 fn segment_range<P: Processor, const BY_FOURS: bool>(ranges: &[u8], formats: [u8; WIDTH]) -> Range<3> {
-    let rows: [Lanes<P>; 6] = if BY_FOURS {
+    let rows: [Lanes<P>; LIMITS] = if BY_FOURS {
         let fours = ranges.as_chunks::<4>().0;
-        let low: &[[u8; 4]; 6] = fours.first_chunk().unwrap_or(&[[0; 4]; 6]);
-        let high: &[[u8; 4]; 6] = fours.last_chunk().unwrap_or(low);
+        let low: &[[u8; 4]; LIMITS] = fours.first_chunk().unwrap_or(&[[0; 4]; LIMITS]);
+        let high: &[[u8; 4]; LIMITS] = fours.last_chunk().unwrap_or(low);
         std::array::from_fn(|n| {
             let halves = u64::from(u32::from_le_bytes(low[n])) | u64::from(u32::from_le_bytes(high[n])) << 32;
             Lanes::from_bytes(halves.to_le_bytes())
         })
     } else {
-        let tracks = ranges.as_chunks::<6>().0;
+        let tracks = ranges.as_chunks::<LIMITS>().0;
         std::array::from_fn(|row| Lanes::from_bytes(std::array::from_fn(|n| tracks.get(n).map_or(0, |track| track[row]))))
     };
     // A track that holds still in the segment has its value here instead, in two bytes a component.

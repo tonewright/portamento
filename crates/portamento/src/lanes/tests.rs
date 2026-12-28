@@ -53,7 +53,8 @@ fn matches_plain_arithmetic<P: Processor>() {
         let vectors = P::transposed([a, b, c, d]);
         assert_eq!(vectors, Portable::transposed([a, b, c, d]));
 
-        // Any byte can be named by a file. The places add up past 32 bits at the end.
+        // Any byte can be named by a file, and half are in or just past the numbers that mean something. The places add up past
+        // 32 bits at the end.
         let named = std::array::from_fn(|_| numbers.below(256) as u8 % if numbers.below(2) == 0 { 34 } else { 255 });
         assert_eq!(bits_of(P::from_bytes(named)), bits_of(Portable::from_bytes(named)));
         for (components, mark) in [(1, 32), (3, 31), (3, 32), (4, 32)] {
