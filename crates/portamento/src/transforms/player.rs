@@ -135,7 +135,7 @@ impl Work for Blend<'_> {
         let mut samples = first.iter().zip(second);
         for (tracks, (first, second)) in rotated.chunks(WIDTH).zip(samples.by_ref()) {
             let first = held::<P>(*first);
-            let between = if still { first } else { between_rotations(first, held(*second), alpha) };
+            let between = if still { at_first(first) } else { between_rotations(first, held(*second), alpha) };
             for (track, rotation) in tracks.iter().zip(P::transposed(stored(normalized(between)))) {
                 out[*track as usize].rotation = rotation;
             }
@@ -143,7 +143,7 @@ impl Work for Blend<'_> {
         let mut vectors = |tracks: &[u32], part: fn(&mut Transform) -> &mut [f32; 3]| {
             for (tracks, (first, second)) in tracks.chunks(WIDTH).zip(samples.by_ref()) {
                 let first = held::<P>(*first);
-                let between = if still { first } else { between_vectors(first, held(*second), alpha) };
+                let between = if still { at_first(first) } else { between_vectors(first, held(*second), alpha) };
                 for (track, [x, y, z, _]) in tracks.iter().zip(P::transposed(stored(between))) {
                     *part(&mut out[*track as usize]) = [x, y, z];
                 }
@@ -158,6 +158,13 @@ impl Work for Blend<'_> {
 fn between_vectors<P: Processor>(from: [Lanes<P>; 4], to: [Lanes<P>; 4], alpha: Lanes<P>) -> [Lanes<P>; 4] {
     let ([x, y, z, w], [to_x, to_y, to_z, to_w]) = (from, to);
     [x.lerp(to_x, alpha), y.lerp(to_y, alpha), z.lerp(to_z, alpha), w.lerp(to_w, alpha)]
+}
+
+/// What blending gives at the first of two samples, which leaves no zero negative.
+#[inline(always)]
+fn at_first<P: Processor>([x, y, z, w]: [Lanes<P>; 4]) -> [Lanes<P>; 4] {
+    let zero = Lanes::splat(0.0);
+    [x + zero, y + zero, z + zero, w + zero]
 }
 
 /// The straight line between two rotations, the shorter way around, and not yet of unit length.

@@ -84,20 +84,22 @@ fn compare(clips: &[clips::Clip], poses: &[u8]) {
         let mut player = read.player();
         let (tracks, floats) = read.sizes();
         let (mut out, mut values) = (vec![Transform::default(); tracks], vec![0.0; floats]);
-        let mut worst = 0f32;
+        let (mut worst, mut wrong) = (0f32, false);
         for row in &poses.rows {
             player.pose(row[0], &mut out, &mut values);
             let ours = out.iter().flat_map(|t| t.rotation.iter().chain(&t.translation).chain(&t.scale)).map(|v| (0, *v));
             assert_eq!(row.len(), 1 + tracks * 10 + floats, "{}", clip.name);
             for ((kind, ours), theirs) in ours.chain(values.iter().map(|v| (1, *v))).zip(&row[1..]) {
-                let apart = if ours == *theirs { 0.0 } else { (ours - theirs).abs() };
+                let same = ours.to_bits() == theirs.to_bits();
+                let apart = (ours - theirs).abs();
+                wrong |= !same;
                 let further = |than: f32| if apart > than || apart.is_nan() { apart } else { than };
                 let (values, equal, most) = found[kind];
-                found[kind] = (values + 1, equal + u64::from(ours == *theirs), further(most));
+                found[kind] = (values + 1, equal + u64::from(same), further(most));
                 worst = further(worst);
             }
         }
-        if worst > 0.0 || worst.is_nan() {
+        if wrong {
             off += 1;
             if off < 6 { println!("{} is {worst} off: {:?}", clip.name, read.header()) }
         }

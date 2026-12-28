@@ -34,7 +34,8 @@ fn every_kind_of_clip_decodes_to_the_bits_the_original_gives() {
                 player.pose(row[0], &mut out);
                 ours.extend(out);
             }
-            assert_eq!(ours, row, "{} at {}", clip.name, row[0]);
+            let bits = |values: &[f32]| values.iter().map(|value| value.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&ours), bits(&row), "{} at {}", clip.name, row[0]);
         }
     }
     assert!(poses.next().is_none());

@@ -240,7 +240,7 @@ impl Player<'_, '_> {
         });
         let alpha = Lanes::<Baseline>::splat(span.alpha);
         for (places, (first, second)) in clip.moving.chunks(WIDTH).zip(first.iter().zip(second)) {
-            let values = if span.alpha == 0.0 { *first } else { Lanes::of(*first).lerp(Lanes::of(*second), alpha).0 };
+            let values = if span.alpha == 0.0 { (Lanes::<Baseline>::of(*first) + Lanes::splat(0.0)).0 } else { Lanes::of(*first).lerp(Lanes::of(*second), alpha).0 };
             for (place, value) in places.iter().zip(values.0) {
                 out[*place as usize] = value;
             }
