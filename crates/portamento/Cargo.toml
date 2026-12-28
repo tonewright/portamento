@@ -1,0 +1,15 @@
+[package]
+name = "portamento"
+version.workspace = true
+edition.workspace = true
+description = "Decode animations compressed with the Animation Compression Library (ACL)"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true

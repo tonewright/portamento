@@ -1,0 +1,15 @@
+[package]
+name = "portamento-bench"
+version.workspace = true
+edition.workspace = true
+description = "Compares Portamento with the original decoder, and times it"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+portamento.workspace = true
