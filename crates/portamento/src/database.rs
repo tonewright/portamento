@@ -1,31 +1,54 @@
 // SPDX-FileCopyrightText: 2026 stringwright
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::bytes::Bytes;
-use crate::header::{fnv1a, Version};
-use crate::Error;
+use crate::bytes::{is_intact, Bytes, SEAL, WORD};
+use crate::{Error, Version};
 
 /// Samples that were split from their tracks, least important first, so a game can load them later or never.
 ///
 /// One database can serve many buffers of tracks. Without a tier of it, tracks still play, from the samples left.
-#[derive(Debug)]
+///
+/// Reading tracks takes from it what they need, so it can be dropped then. To play with a tier that was loaded later, read
+/// the database and the tracks again.
+#[derive(Clone, Debug)]
 pub struct Database<'a> {
-    /// For each buffer, its hash and where its segments begin in the database's table.
-    clips: &'a [u8],
+    /// For each buffer, where its segments begin in the database's table, and its hash.
+    clips: Vec<(u32, u32)>,
     /// The samples each segment has in each tier, by the segment's place in that table.
     segments: Vec<(u32, [Tier; 2])>,
     pub(crate) bulk: [&'a [u8]; 2],
 }
 
-/// Where a database's samples are. The tier of medium importance comes first, then the lowest.
+/// What a database says of itself, which its samples need not be loaded for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DatabaseHeader {
+    /// The size of the buffer in bytes, with the samples if they are in it.
+    pub size: usize,
+    /// The version of the format.
+    pub version: Version,
+    /// Whether the samples are in the buffer, for [`Bulk::Inline`].
+    pub is_inline: bool,
+    /// The size of the samples of medium importance in bytes. Zero if there are none.
+    pub medium: usize,
+    /// The size of the samples of the lowest importance in bytes. Zero if there are none.
+    pub lowest: usize,
+}
+
+/// Where a database's samples are.
 #[derive(Clone, Copy, Debug)]
 pub enum Bulk<'a> {
     /// Inside the database's own buffer.
     Inline,
-    /// Both tiers in a row, the second at a multiple of four bytes.
+    /// Those of medium importance, then the lowest at the next multiple of four bytes.
     Joined(&'a [u8]),
-    /// Each tier alone, or `None` for one that is not loaded.
-    Apart([Option<&'a [u8]>; 2]),
+    /// Each in a buffer of its own, or `None` for those that are not loaded.
+    Apart {
+        /// The samples of medium importance.
+        medium: Option<&'a [u8]>,
+        /// The samples of the lowest importance.
+        lowest: Option<&'a [u8]>,
+    },
 }
 
 /// One segment's samples in one tier: a bit for each, the first in the highest, and where they begin.
@@ -35,67 +58,99 @@ pub(crate) struct Tier {
     pub at: u32,
 }
 
-impl<'a> Database<'a> {
+impl DatabaseHeader {
     const TAG: u32 = 0xac11_db01;
-    /// The size and the hash come first, and offsets count from after them.
-    const START: usize = 8;
-    /// The flag of a database with its samples inside.
-    const IS_INLINE: u32 = 1;
-    /// The size of the header from there on.
-    const HEADER: usize = 56;
+    /// Its size.
+    const END: usize = 64;
+
+    /// Read the header at the start of `bytes`. Nothing after it is looked at.
+    pub fn read(bytes: &[u8]) -> Result<Self, Error> {
+        Fields::read(bytes).map(|fields| fields.header)
+    }
+}
+
+/// The whole header, as it is stored. Offsets count from after the seal.
+struct Fields {
+    header: DatabaseHeader,
+    /// For each tier, how many chunks its samples are in, and where they are if they are in the buffer.
+    chunks: [u32; 2],
+    at: [usize; 2],
+    clips: usize,
+    segments: usize,
+    clip_table: usize,
+}
+
+impl Fields {
+    fn read(bytes: &[u8]) -> Result<Self, Error> {
+        let [size, _hash, tag, version, medium_chunks, lowest_chunks, _most, clips, segments, clip_table, medium, lowest, medium_at, lowest_at] =
+            Bytes(Bytes(bytes).slice(0, DatabaseHeader::END)?).u32s(0)?;
+        if tag != DatabaseHeader::TAG {
+            return Err(Error::Tag(tag));
+        }
+        let (version, is_inline) = (Version::known(version as u16)?, version >> 16 & 1 != 0);
+        Ok(Self {
+            header: DatabaseHeader { size: size as usize, version, is_inline, medium: medium as usize, lowest: lowest as usize },
+            chunks: [medium_chunks, lowest_chunks],
+            at: [medium_at as usize, lowest_at as usize],
+            clips: clips as usize,
+            segments: segments as usize,
+            clip_table: clip_table as usize,
+        })
+    }
+}
+
+impl<'a> Database<'a> {
     /// The entry that opens a buffer's rows in the table, and the size of each row.
     const CLIP: u32 = 8;
+    /// The size of a segment's row in the table.
     const SEGMENT: u32 = 16;
-    /// The sizes of the rows of the list of buffers, and of a chunk's segments.
-    const CLIP_ROW: usize = 8;
-    const SEGMENT_ROW: usize = 20;
+    /// The rows of the list of buffers, and of the list of chunks.
+    const CLIP_ROW: usize = 2 * WORD;
+    const CHUNK_ROW: usize = 2 * WORD;
+    /// What begins a chunk, and the row it has for each segment.
+    const CHUNK_HEADER: usize = 3 * WORD;
+    const SEGMENT_ROW: usize = 5 * WORD;
 
     /// Open a database whose samples are in `bulk`.
     pub fn read(bytes: &'a [u8], bulk: Bulk<'a>) -> Result<Self, Error> {
-        let [size, _hash, tag, version] = Bytes(bytes).u32s(0)?;
-        if tag != Self::TAG {
-            return Err(Error::Tag(tag));
-        }
-        let (version, flags) = (version as u16, version >> 16);
-        if !Version::has_databases(version) {
-            return Err(Error::Version(version));
-        }
-        let bytes = Bytes(Bytes(bytes).slice(0, size as usize)?).from(Self::START)?;
-        let [medium, low, _most, clips, segments, clip_table] = bytes.u32s(8)?;
-        let [medium_size, low_size, medium_at, low_at] = bytes.u32s(32)?.map(|n| n as usize);
-        let sizes = [medium_size, low_size];
+        let Fields { header, chunks, at, clips, segments, clip_table } = Fields::read(bytes)?;
+        let bytes = Bytes(Bytes(bytes).slice(0, header.size)?).from(SEAL)?;
+        let sizes = [header.medium, header.lowest];
+        // A tier without samples has no place.
+        let part = |bytes: Bytes<'a>, at: usize, size: usize| if size == 0 { Ok(&[][..]) } else { bytes.slice(at, size) };
         let bulk = match bulk {
-            Bulk::Inline if flags & Self::IS_INLINE == 0 => {
-                return Err(Error::Inconsistent("the database's samples are not in it"));
-            }
-            Bulk::Inline => [Some(bytes.slice(medium_at, medium_size)?), Some(bytes.slice(low_at, low_size)?)],
+            Bulk::Inline if !header.is_inline => return Err(Error::Inconsistent("the database's samples are not in it")),
+            Bulk::Inline => [Some(part(bytes, at[0], sizes[0])?), Some(part(bytes, at[1], sizes[1])?)],
             Bulk::Joined(all) => {
-                let second = medium_size.next_multiple_of(4);
-                [Some(Bytes(all).slice(0, medium_size)?), Some(Bytes(all).slice(if low_size > 0 { second } else { 0 }, low_size)?)]
+                [Some(part(Bytes(all), 0, sizes[0])?), Some(part(Bytes(all), sizes[0].next_multiple_of(4), sizes[1])?)]
             }
-            Bulk::Apart(tiers) => {
-                for (tier, size) in tiers.iter().zip(sizes) {
-                    if tier.is_some_and(|tier| tier.len() < size) {
-                        return Err(Error::Truncated);
-                    }
+            Bulk::Apart { medium, lowest } => {
+                let tiers = [medium, lowest];
+                if tiers.iter().zip(sizes).any(|(tier, size)| tier.is_some_and(|tier| tier.len() < size)) {
+                    return Err(Error::Truncated);
                 }
                 tiers
             }
         };
 
-        let clips = bytes.slice(clip_table as usize, (clips as usize).checked_mul(Self::CLIP_ROW).ok_or(Error::Truncated)?)?;
+        let clips = bytes.rows(clip_table, clips, Self::CLIP_ROW)?.chunks_exact(Self::CLIP_ROW);
+        let clips = clips.map(|row| Bytes(row).u32s(0).map(|[hash, clip]| (clip, hash)));
+        let mut clips = clips.collect::<Result<Vec<_>, _>>()?;
+        clips.sort_unstable();
+
+        // A segment has a row for each tier at most, and each row is somewhere in the samples.
         let held: usize = bulk.iter().flatten().map(|bulk| bulk.len() / Self::SEGMENT_ROW).sum();
-        let most = (segments as usize).saturating_mul(2).min(held);
+        let most = segments.saturating_mul(2).min(held);
         let mut rows: Vec<(u32, [Tier; 2])> = Vec::new();
-        let mut chunk_row = Self::HEADER;
-        for (tier, chunks) in [medium, low].into_iter().enumerate() {
+        let mut chunk_row = DatabaseHeader::END - SEAL;
+        for (tier, chunks) in chunks.into_iter().enumerate() {
             for _ in 0..chunks {
                 let [_size, at] = bytes.u32s(chunk_row)?;
-                chunk_row += 8;
+                chunk_row += Self::CHUNK_ROW;
                 let Some(bulk) = bulk[tier] else { continue };
                 let chunk = Bytes(bulk).from(at as usize)?;
                 let [_index, _size, count] = chunk.u32s(0)?;
-                let chunk = chunk.slice(12, (count as usize).checked_mul(Self::SEGMENT_ROW).ok_or(Error::Truncated)?)?;
+                let chunk = chunk.rows(Self::CHUNK_HEADER, count as usize, Self::SEGMENT_ROW)?;
                 // Before memory is taken, as chunks that lie over each other could name the same rows again and again.
                 if rows.len() + count as usize > most {
                     return Err(Error::Inconsistent("the database has more segments than it says"));
@@ -125,14 +180,14 @@ impl<'a> Database<'a> {
         Ok(Self { clips, segments: rows, bulk: bulk.map(Option::unwrap_or_default) })
     }
 
-    /// Whether the hash of the database's own buffer is that of its content.
+    /// Whether the hash of the buffer that `bytes` begins with is that of its content. Samples kept in other buffers are not
+    /// covered.
     pub fn verify(bytes: &[u8]) -> bool {
-        let Ok([size, hash]) = Bytes(bytes).u32s(0) else { return false };
-        bytes.get(Self::START..size as usize).is_some_and(|content| fnv1a(content) == hash)
+        is_intact(bytes)
     }
 
     pub(crate) fn holds(&self, clip: u32, hash: u32) -> bool {
-        self.clips.chunks_exact(Self::CLIP_ROW).any(|row| Bytes(row).u32s(0) == Ok([hash, clip]))
+        self.clips.binary_search(&(clip, hash)).is_ok()
     }
 
     pub(crate) fn tiers(&self, clip: u32, segment: u32) -> [Tier; 2] {

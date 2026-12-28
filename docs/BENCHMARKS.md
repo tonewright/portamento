@@ -10,14 +10,14 @@ HoYoverse's version and a database. The figures are nanoseconds for each bone of
 
 | Work | Clips | Portamento | Original, AVX2 | Original, SSE2 | Times faster than AVX2 |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| Play | Wuthering Waves | 1.8 | 12.8 | 14.4 | 7.0 |
-| Play | Zenless Zone Zero | 3.2 | 15.5 | 14.9 | 4.8 |
-| Every sample | Wuthering Waves | 2.5 | 12.8 | 14.1 | 5.2 |
-| Every sample | Zenless Zone Zero | 3.6 | 16.5 | 17.1 | 4.6 |
-| Seek | Wuthering Waves | 6.7 | 14.6 | 15.2 | 2.2 |
-| Seek | Zenless Zone Zero | 6.6 | 13.4 | 14.8 | 2.0 |
-| Open | Wuthering Waves | 24.1 | 21.6 | 23.3 | 0.9 |
-| Open | Zenless Zone Zero | 37.1 | 32.1 | 34.4 | 0.9 |
+| Play | Wuthering Waves | 1.8 | 12.1 | 13.1 | 6.8 |
+| Play | Zenless Zone Zero | 2.9 | 12.9 | 14.1 | 4.5 |
+| Every sample | Wuthering Waves | 2.5 | 12.2 | 13.2 | 4.9 |
+| Every sample | Zenless Zone Zero | 2.9 | 13.1 | 14.3 | 4.5 |
+| Seek | Wuthering Waves | 5.5 | 12.4 | 13.4 | 2.2 |
+| Seek | Zenless Zone Zero | 6.7 | 13.1 | 14.2 | 1.9 |
+| Open | Wuthering Waves | 19.8 | 18.1 | 19.0 | 0.9 |
+| Open | Zenless Zone Zero | 27.9 | 23.8 | 24.7 | 0.9 |
 
 | Work | What it includes |
 | :--- | :--- |
@@ -26,12 +26,12 @@ HoYoverse's version and a database. The figures are nanoseconds for each bone of
 | Seek | as many poses as *play*, at scattered times |
 | Open | reading the headers, and one pose |
 
-**The poses are the same**, to the last bit, for every clip: 26.7 million values of transforms and 0.4 million of curves, at
-eight times in each clip.
+**The poses have the same bits** for every clip that both read, 26.7 million values of transforms and 0.4 million of curves at
+eight times in each clip, but for the curves of five clips that [the original misreads](DESIGN.md#exactness). A few clips
+of ACL 1 are read by neither.
 
-**Opening takes a sixth longer than the original's.** Portamento checks that every sample lies inside the buffer, and takes
-memory for what it remembers. The original trusts the buffer, and works out how a segment is packed again for each pose.
-The first few poses make up for it.
+**Opening takes 10 to 17% longer than the original's.** Portamento checks that every sample lies inside the buffer, and
+works out what the original does again for each pose. The first pose or two after it make up for it.
 
 **How it was measured:**
 
@@ -48,13 +48,15 @@ would let it leave some checks out; AMD and ARM processors; and more than one th
 ## Run it again
 
 [`tools/original`](../tools/original/README.md) says how to build the original. A file of clips holds any number of them,
-in [a simple layout](../tools/clips/src/lib.rs) that you write from a game's files, or use the one the tests have:
+in [a simple layout](../tools/clips/src/lib.rs) that you write from a game's files. The tests have a small one:
 
 ```sh
+original dump tools/clips/made.pack poses
+cargo run --release -p bench -- compare tools/clips/made.pack poses
+
 original every tools/clips/made.pack
 cargo run --release -p bench -- every tools/clips/made.pack
 ```
 
-`play`, `seek` and `open` take the place of `every`. Give a number after the file for more passes. Compare the poses first,
-with `original dump <pack> <poses>` and `cargo run --release -p bench -- compare <pack> <poses>`. Run the two by turns,
-on one core, and compare them only with each other.
+Compare the poses first. `play`, `seek` and `open` take the place of `every`, and a number after the file asks for more
+passes. Run the two by turns, on one core, and compare them only with each other.

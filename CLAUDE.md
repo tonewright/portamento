@@ -11,8 +11,17 @@ Before you change something:
 
 ## Layout
 
-`crates/portamento` is the library. In it, `lanes` is the arithmetic on eight floats, `packed` eight tracks of packed
-values, `timeline` the samples around a time, and `transforms` and `floats` the two kinds of tracks.
+`crates/portamento` is the library. Each part uses only those below it:
+
+| Module | What it holds |
+| :--- | :--- |
+| `transforms`, `floats` | the two kinds of tracks, with a player for each |
+| `kept` | what a player keeps from one pose to the next |
+| `timeline` | the samples around a time, and where their bits are |
+| `header`, `database` | what a buffer says of itself, and samples that were split off |
+| `packed` | eight tracks of packed values |
+| `lanes` | eight floats at a time, and how each kind of processor adds them and takes them out of the stream |
+| `bits`, `bytes`, `error` | reading a stream of bits, reading a file's numbers, and why a file is refused |
 
 | Tool | What it is |
 | :--- | :--- |
@@ -29,7 +38,7 @@ values, `timeline` the samples around a time, and `transforms` and `floats` the 
 **Decoding**
 
 - **Every value is the original's, to the last bit.** The order of additions and the way a number is rounded are part of
-  the format. A change that moves a bit is wrong, or says which original it follows.
+  the format. A change that moves a bit is wrong. [One exception](docs/DESIGN.md#exactness) is known.
 - **Every kind of processor gives the same bits.** `lanes` has a test for each.
 - **Check every byte.** A length, count or offset is compared with the bytes available before it is used, and memory is
   reserved only for what those bytes could fill. A damaged file gives an error, or a wrong pose. It never causes a panic,

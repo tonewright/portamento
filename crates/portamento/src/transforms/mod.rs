@@ -5,17 +5,19 @@
 
 mod player;
 mod sections;
+mod vectors;
 
-pub use player::Player;
+pub use player::TransformPlayer;
 
-use crate::bytes::{row, Bytes};
-use crate::lanes::{Baseline, Eight, Lanes, Processor, WIDTH};
-use crate::packed::{with_w, Range};
+use crate::bytes::{row, words, Bytes, WORD};
+use crate::lanes::{Baseline, Lanes, Processor, WIDTH};
+use crate::packed::Range;
 use crate::timeline::{Layout, Timeline};
 use crate::{Database, Error, Header, Kind};
-use sections::{Rotations, Sections};
+use sections::{by_fours, Rotations, Sections};
+use vectors::with_w;
 
-/// A bone's place against its parent.
+/// A bone's place against its parent: ten floats in a row, in the order of the fields.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(C)]
 pub struct Transform {
@@ -33,8 +35,14 @@ impl Default for Transform {
     }
 }
 
+impl From<Transform> for [f32; 10] {
+    fn from(Transform { rotation: [x, y, z, w], translation: [tx, ty, tz], scale: [sx, sy, sz] }: Transform) -> Self {
+        [x, y, z, w, tx, ty, tz, sx, sy, sz]
+    }
+}
+
 /// A clip of transform tracks, read and checked, whose samples are still packed.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Transforms<'a> {
     header: Header,
     /// What does not move, and the defaults of what does.
@@ -44,8 +52,26 @@ pub struct Transforms<'a> {
     sections: Sections,
     /// The range over the whole clip of each eight moving tracks.
     ranges: Vec<Range<3>>,
+    /// Which part of each track is at rest, constant or moving: [`KINDS`] to a word.
+    kinds: &'a [u8],
     /// None where there is nothing to decode.
     timeline: Option<Timeline<'a>>,
+}
+
+/// How many tracks a word says the kind of, in two bits each, the first in the highest. The low one says constant, and the
+/// high one moving.
+const KINDS: usize = 16;
+const ALL_CONSTANT: u32 = 0x5555_5555;
+const ALL_MOVING: u32 = 0xaaaa_aaaa;
+
+/// Go through the tracks of a word, the `n`th of its part, that have one of the bits of `mask`.
+fn each_of(mut word: u32, mask: u32, n: usize, mut with: impl FnMut(u32)) {
+    word &= mask;
+    while word != 0 {
+        let bit = word.leading_zeros();
+        word &= !((1 << 31) >> bit);
+        with((n * KINDS) as u32 + bit / 2);
+    }
 }
 
 /// The header of the tracks' own kind, as it is stored.
@@ -76,43 +102,35 @@ impl<'a> Transforms<'a> {
     /// Read a buffer of transform tracks, and `database` if part of them was split into one.
     pub fn read(bytes: &'a [u8], database: Option<&Database<'a>>) -> Result<Self, Error> {
         let header = Header::read(bytes)?;
-        if let Kind::Floats(width) = header.kind {
-            return Err(Error::Kind(width - 1));
+        if header.kind != Kind::Transform {
+            return Err(Error::OtherKind(header.kind));
         }
-        let bytes = Bytes(bytes).slice(0, header.size)?;
+        let source = Bytes(Bytes(bytes).slice(0, header.size)?).from(Header::END)?;
         let flags = header.flags;
         let at_rest = Transform { scale: [flags.default_scale(); 3], ..Transform::default() };
+        let parts = if flags.has_scale() { 3 } else { 2 };
+        // All rotations, then translations, then scales.
+        let part_size = header.tracks.div_ceil(KINDS) * WORD;
         if header.tracks == 0 || header.samples == 0 {
-            Bytes(bytes).slice(0, header.tracks)?;
-            let still = vec![at_rest; header.tracks];
-            return Ok(Self { header, still, moving: Vec::new(), sections: Sections::default(), ranges: Vec::new(), timeline: None });
+            // The kinds are there all the same, which bounds what a false number of tracks can take.
+            source.slice(0, part_size * parts)?;
+            let (still, sections) = (vec![at_rest; header.tracks], Sections::default());
+            return Ok(Self { header, still, moving: Vec::new(), sections, ranges: Vec::new(), kinds: &[], timeline: None });
         }
-        let source = Bytes(bytes).from(Header::END)?;
         let fields = Fields::read(source)?;
         let rotations = Rotations::from_format(flags.rotation_format())?;
 
-        // Two bits say what each track's part is, sixteen parts to a word: all rotations, then translations, then scales.
-        let words = header.tracks.div_ceil(16);
-        let parts = if flags.has_scale() { 3 } else { 2 };
-        let kinds = source.slice(fields.kinds, words * 4 * parts)?;
+        let kinds = source.slice(fields.kinds, part_size * parts)?;
         let mut still = vec![at_rest; header.tracks];
         let mut moving = Vec::with_capacity(fields.moving.iter().sum::<usize>().min(header.tracks * parts));
-        let mut constants = Constants { rest: source.from(fields.constants)?.0, rotations };
+        let mut constants = Constants { rest: source.from(fields.constants)?, rotations };
         let mut constant = Vec::with_capacity(header.tracks);
-        for (part, kinds) in kinds.chunks_exact(words * 4).enumerate() {
+        for (part, kinds) in kinds.chunks_exact(part_size).enumerate() {
             let before = moving.len();
             constant.clear();
-            for (n, word) in kinds.chunks_exact(4).enumerate() {
-                let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-                // The low bit of each pair says constant, and the high one moving.
-                for (mask, list) in [(0x5555_5555, &mut constant), (0xaaaa_aaaa, &mut moving)] {
-                    let mut left = word & mask;
-                    while left != 0 {
-                        let bit = left.leading_zeros();
-                        left &= !((1 << 31) >> bit);
-                        list.push(n as u32 * 16 + bit / 2);
-                    }
-                }
+            for (n, word) in words(kinds).enumerate() {
+                each_of(word, ALL_CONSTANT, n, |track| constant.push(track));
+                each_of(word, ALL_MOVING, n, |track| moving.push(track));
             }
             if [constant.last(), moving[before..].last()].into_iter().flatten().any(|track| *track as usize >= header.tracks) {
                 return Err(Error::Inconsistent("a track past the last is not at rest"));
@@ -130,7 +148,6 @@ impl<'a> Transforms<'a> {
         if fields.packed != sections.packed() {
             return Err(Error::Inconsistent("the packed tracks are not as many as were counted"));
         }
-        let ranges = sections.clip_ranges(source.from(fields.ranges)?)?;
         let layout = Layout {
             segments: fields.segments,
             firsts: Fields::SIZE,
@@ -139,7 +156,11 @@ impl<'a> Transforms<'a> {
             samples_at: |data| sections.samples_at(data, fields.segments > 1),
         };
         let timeline = Timeline::read(&header, source.0, &layout, database)?;
-        Ok(Self { header, still, moving, sections, ranges, timeline: Some(timeline) })
+        if !sections.fit(&timeline) {
+            return Err(Error::Inconsistent("a sample is shorter than its whole floats"));
+        }
+        let ranges = sections.clip_ranges(source.from(fields.ranges)?)?;
+        Ok(Self { header, still, moving, sections, ranges, kinds, timeline: Some(timeline) })
     }
 
     /// What the buffer says of itself.
@@ -152,56 +173,93 @@ impl<'a> Transforms<'a> {
         self.still.len()
     }
 
-    /// Something to decode poses with. It remembers the samples it decoded last, so keep one for as long as the clip
-    /// plays.
-    pub fn player(&self) -> Player<'_, 'a> {
-        Player::new(self)
+    /// Take the pose of a skeleton at rest for what the clip has no value for. A clip whose header does not say it has a
+    /// [plain rest](Header::has_plain_rest) needs it.
+    ///
+    /// # Panics
+    ///
+    /// If `pose` does not hold as many transforms as the clip has tracks.
+    #[track_caller]
+    pub fn rest_at(&mut self, pose: &[Transform]) {
+        self.check(pose);
+        let part_size = self.header.tracks.div_ceil(KINDS) * WORD;
+        let parts = if self.timeline.is_some() { self.kinds.chunks_exact(part_size) } else { [].chunks_exact(1) };
+        let mut given = [false; 3];
+        for (part, kinds) in parts.enumerate() {
+            given[part] = true;
+            for (n, word) in words(kinds).enumerate() {
+                // Moved to the low bits, those of a track that is neither constant nor moving.
+                each_of(!(word | word >> 1), ALL_CONSTANT, n, |track| {
+                    let track = track as usize;
+                    if let (Some(to), Some(from)) = (self.still.get_mut(track), pose.get(track)) {
+                        to.take_part(part, from);
+                    }
+                });
+            }
+        }
+        for part in (0..3).filter(|part| !given[*part]) {
+            self.still.iter_mut().zip(pose).for_each(|(to, from)| to.take_part(part, from));
+        }
+    }
+
+    #[track_caller]
+    fn check(&self, pose: &[Transform]) {
+        assert!(pose.len() == self.tracks(), "a slice of {} transforms for a clip of {} tracks", pose.len(), self.tracks());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timeline(&self) -> Option<&Timeline<'a>> {
+        self.timeline.as_ref()
+    }
+}
+
+impl Transform {
+    /// Copy the rotation, the translation or the scale.
+    fn take_part(&mut self, part: usize, from: &Self) {
+        match part {
+            0 => self.rotation = from.rotation,
+            1 => self.translation = from.translation,
+            _ => self.scale = from.scale,
+        }
     }
 }
 
 /// The values of what does not move, read in the order they are stored.
 struct Constants<'a> {
-    rest: &'a [u8],
+    rest: Bytes<'a>,
     rotations: Rotations,
 }
 
 impl Constants<'_> {
-    fn take(&mut self, size: usize) -> Result<&[u8], Error> {
-        let (taken, rest) = self.rest.split_at_checked(size).ok_or(Error::Truncated)?;
-        self.rest = rest;
-        Ok(taken)
-    }
+    /// The sizes of a rotation stored whole, and of three components.
+    const FOUR: usize = 4 * WORD;
+    const THREE: usize = 3 * WORD;
 
     fn place(&mut self, part: usize, tracks: &[u32], out: &mut [Transform]) -> Result<(), Error> {
-        if part > 0 {
-            let values = self.take(tracks.len() * 12)?;
-            for (track, value) in tracks.iter().zip(values.chunks_exact(12)) {
-                let out = &mut out[*track as usize];
-                let to = if part == 1 { &mut out.translation } else { &mut out.scale };
-                let [x, y, z, _] = row(value);
-                *to = [x, y, z];
-            }
-            return Ok(());
-        }
-        let whole = self.rotations == Rotations::Whole;
-        let values = self.take(tracks.len() * if whole { 16 } else { 12 })?;
-        if whole {
-            for (track, value) in tracks.iter().zip(values.chunks_exact(16)) {
-                out[*track as usize].rotation = row(value);
-            }
-            return Ok(());
-        }
-        for (tracks, values) in tracks.chunks(WIDTH).zip(values.chunks(WIDTH * 12)) {
-            // One component of up to four tracks at a time.
-            let mut components = [Eight::default(); 3];
-            for (half, four) in values.chunks(4 * 12).enumerate() {
-                for (eight, bytes) in components.iter_mut().zip(four.chunks_exact(four.len() / 3)) {
-                    eight.0[half * 4..][..4].copy_from_slice(&row(bytes));
+        match (part, self.rotations) {
+            (0, Rotations::Whole) => {
+                let values = self.rest.take(tracks.len() * Self::FOUR)?;
+                for (track, value) in tracks.iter().zip(values.chunks_exact(Self::FOUR)) {
+                    out[*track as usize].rotation = row(value);
                 }
             }
-            let rotations = Baseline::transposed(with_w(components.map(Lanes::<Baseline>::of)));
-            for (track, rotation) in tracks.iter().zip(rotations) {
-                out[*track as usize].rotation = rotation;
+            (0, _) => {
+                let values = self.rest.take(tracks.len() * Self::THREE)?;
+                for (tracks, values) in tracks.chunks(WIDTH).zip(values.chunks(WIDTH * Self::THREE)) {
+                    let rotations = Baseline::transposed(with_w(by_fours::<3>(values).map(Lanes::<Baseline>::of)));
+                    for (track, rotation) in tracks.iter().zip(rotations) {
+                        out[*track as usize].rotation = rotation;
+                    }
+                }
+            }
+            _ => {
+                let values = self.rest.take(tracks.len() * Self::THREE)?;
+                for (track, value) in tracks.iter().zip(values.chunks_exact(Self::THREE)) {
+                    let out = &mut out[*track as usize];
+                    let to = if part == 1 { &mut out.translation } else { &mut out.scale };
+                    let [x, y, z, _] = row(value);
+                    *to = [x, y, z];
+                }
             }
         }
         Ok(())

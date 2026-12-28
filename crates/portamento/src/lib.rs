@@ -3,25 +3,48 @@
 
 //! Decodes animations compressed with the Animation Compression Library (ACL).
 //!
-//! A clip is a buffer of [`Transforms`] or [`Floats`]. Read one, take a player from it, and ask that for the pose at a time.
-//! A clip whose samples were split off also needs its [`Database`].
+//! A clip is a buffer of [`Transforms`] or [`Floats`]. Read one, and ask a player for its pose at a time:
+//!
+//! ```no_run
+//! use portamento::{Transform, TransformPlayer, Transforms};
+//!
+//! # fn pose(bytes: &[u8]) -> Result<Vec<Transform>, portamento::Error> {
+//! let clip = Transforms::read(bytes, None)?;
+//! let mut pose = vec![Transform::default(); clip.tracks()];
+//! TransformPlayer::new().pose(&clip, 0.5, &mut pose);
+//! # Ok(pose)
+//! # }
+//! ```
+//!
+//! A clip whose samples were split off also needs its [`Database`]. Clips can be shared between threads; give each thread a
+//! player of its own.
+
+// A clip's bits are counted in `usize`, and four billion bits are half a gigabyte.
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("Portamento needs a 64-bit system");
 
 mod bits;
 mod bytes;
 mod database;
 mod error;
-pub mod floats;
+mod floats;
 mod header;
+mod kept;
 mod lanes;
 mod packed;
 mod timeline;
-pub mod transforms;
+mod transforms;
 
-pub use database::{Bulk, Database};
+pub use database::{Bulk, Database, DatabaseHeader};
 pub use error::Error;
+pub use floats::{FloatPlayer, Floats};
 pub use header::{Header, Kind, Version};
-pub use floats::Floats;
-pub use transforms::{Transform, Transforms};
+pub use transforms::{Transform, TransformPlayer, Transforms};
+
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<(Transforms, TransformPlayer, Floats, FloatPlayer, Database)>();
+};
 
 #[cfg(doctest)]
 #[doc = include_str!("../../../README.md")]

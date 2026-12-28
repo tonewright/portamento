@@ -1,25 +1,31 @@
 // SPDX-FileCopyrightText: 2026 stringwright
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `compare <pack> <poses>` compares every value with those the original decoder wrote, and `every`, `play`, `seek` and
-//! `open` with `<pack> [passes]` time the work the original's own program times.
+//! Compares the poses of a file of clips with those the original decoder wrote, or times the same work that
+//! `tools/original` times.
 
-use portamento::{floats, transforms, Bulk, Database, Floats, Transform, Transforms};
+use portamento::{Bulk, Database, DatabaseHeader, Error, FloatPlayer, Floats, Header, Transform, TransformPlayer, Transforms};
+use std::process::ExitCode;
 use std::time::Instant;
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let bytes = std::fs::read(&args[1]).expect("the pack can be read");
-    let clips = clips::clips(&bytes);
-    match args[0].as_str() {
-        "compare" => compare(&clips, &std::fs::read(&args[2]).expect("the poses can be read")),
-        mode => time(mode, &clips, args.get(2).map_or(5, |n| n.parse().expect("a number of passes"))),
-    }
-}
+const USAGE: &str = "usage: bench compare <pack> <poses>
+       bench open|every|play|seek <pack> [passes]";
 
-fn database<'a>(clip: &clips::Clip<'a>) -> Option<Database<'a>> {
-    let read = || Database::read(clip.database, Bulk::Inline).or_else(|_| Database::read(clip.database, Bulk::Joined(clip.bulk)));
-    (!clip.database.is_empty()).then(|| read().expect(clip.name))
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let read = |path: &str| std::fs::read(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+    let done = match args[..] {
+        ["compare", pack, poses] => compare(&clips::clips(&read(pack)), &read(poses)),
+        [mode, pack] => time(mode, &clips::clips(&read(pack)), 5),
+        [mode, pack, passes] => passes.parse().is_ok_and(|passes| time(mode, &clips::clips(&read(pack)), passes)),
+        _ => false,
+    };
+    if done {
+        return ExitCode::SUCCESS;
+    }
+    eprintln!("{USAGE}");
+    ExitCode::FAILURE
 }
 
 /// Both kinds of tracks of a clip, as games store them side by side.
@@ -28,133 +34,153 @@ struct Clip<'a> {
     floats: Option<Floats<'a>>,
 }
 
-struct Player<'c, 'a> {
-    transforms: Option<transforms::Player<'c, 'a>>,
-    floats: Option<floats::Player<'c, 'a>>,
+#[derive(Default)]
+struct Player {
+    transforms: TransformPlayer,
+    floats: FloatPlayer,
+}
+
+/// Room for any clip's pose.
+struct Pose {
+    transforms: Vec<Transform>,
+    floats: Vec<f32>,
 }
 
 impl<'a> Clip<'a> {
-    fn read(clip: &clips::Clip<'a>, database: Option<&Database<'a>>) -> Result<Self, portamento::Error> {
+    fn read(clip: &clips::Clip<'a>) -> Result<Self, Error> {
         let some = |bytes: &'a [u8]| (!bytes.is_empty()).then_some(bytes);
+        let database = some(clip.database).map(|bytes| {
+            let bulk = if DatabaseHeader::read(bytes)?.is_inline { Bulk::Inline } else { Bulk::Joined(clip.bulk) };
+            Database::read(bytes, bulk)
+        });
+        let database = database.transpose()?;
         Ok(Self {
-            transforms: some(clip.transforms).map(|bytes| Transforms::read(bytes, database)).transpose()?,
-            floats: some(clip.floats).map(|bytes| Floats::read(bytes, database)).transpose()?,
+            transforms: some(clip.transforms).map(|bytes| Transforms::read(bytes, database.as_ref())).transpose()?,
+            floats: some(clip.floats).map(|bytes| Floats::read(bytes, database.as_ref())).transpose()?,
         })
     }
 
-    fn header(&self) -> &portamento::Header {
-        self.transforms.as_ref().map(Transforms::header).or(self.floats.as_ref().map(Floats::header)).expect("tracks")
+    fn header(&self) -> &Header {
+        self.transforms.as_ref().map(Transforms::header).or(self.floats.as_ref().map(Floats::header)).expect("a clip has tracks")
     }
 
     fn sizes(&self) -> (usize, usize) {
-        (self.transforms.as_ref().map_or(0, Transforms::tracks), self.floats.as_ref().map_or(0, Floats::values))
-    }
-
-    fn player(&self) -> Player<'_, 'a> {
-        Player { transforms: self.transforms.as_ref().map(Transforms::player), floats: self.floats.as_ref().map(Floats::player) }
+        (self.transforms.as_ref().map_or(0, Transforms::tracks), self.floats.as_ref().map_or(0, Floats::pose_len))
     }
 }
 
-impl Player<'_, '_> {
-    fn pose(&mut self, time: f32, transforms: &mut [Transform], floats: &mut [f32]) {
-        if let Some(player) = &mut self.transforms { player.pose(time, transforms) }
-        if let Some(player) = &mut self.floats { player.pose(time, floats) }
-    }
-
-    fn sample(&mut self, sample: usize, transforms: &mut [Transform], floats: &mut [f32]) {
-        if let Some(player) = &mut self.transforms { player.sample(sample, transforms) }
-        if let Some(player) = &mut self.floats { player.sample(sample, floats) }
+impl Player {
+    fn pose(&mut self, clip: &Clip, time: f32, pose: &mut Pose) {
+        let (tracks, floats) = clip.sizes();
+        if let Some(clip) = &clip.transforms { self.transforms.pose(clip, time, &mut pose.transforms[..tracks]) }
+        if let Some(clip) = &clip.floats { self.floats.pose(clip, time, &mut pose.floats[..floats]) }
     }
 }
 
-fn compare(clips: &[clips::Clip], poses: &[u8]) {
-    // For transforms and floats: how many values, how many of them equal, and how far off the worst is.
-    let mut found = [(0u64, 0u64, 0f32); 2];
-    let (mut off, mut refused) = (0, 0);
-    for (clip, poses) in clips.iter().zip(clips::poses(poses)) {
-        let database = database(clip);
-        let read = match Clip::read(clip, database.as_ref()) {
+impl Pose {
+    fn for_each<'c>(clips: impl IntoIterator<Item = &'c Clip<'c>>) -> Self {
+        let most = clips.into_iter().map(Clip::sizes).fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
+        Self { transforms: vec![Transform::default(); most.0], floats: vec![0.0; most.1] }
+    }
+}
+
+/// How many values were compared, how many of them have the same bits, and how far off the worst is.
+#[derive(Clone, Copy, Default)]
+struct Found {
+    values: u64,
+    same: u64,
+    worst: f32,
+}
+
+fn compare(clips: &[clips::Clip], poses: &[u8]) -> bool {
+    let poses: Vec<_> = clips::poses(poses).collect();
+    assert_eq!(clips.len(), poses.len(), "the poses are of another file of clips");
+    let mut found = [Found::default(); 2];
+    let (mut wrong, mut refused, mut only_there) = (0, 0, 0);
+    let mut player = Player::default();
+    for (clip, poses) in clips.iter().zip(poses) {
+        let read = match Clip::read(clip) {
             Ok(read) => read,
             Err(error) => {
                 refused += 1;
-                if !poses.rows.is_empty() { println!("{}: {error}, which the original reads", clip.name) }
+                if !poses.rows.is_empty() {
+                    only_there += 1;
+                    println!("{}: {error}, which the original reads", clip.name);
+                }
                 continue;
             }
         };
-        let mut player = read.player();
-        let (tracks, floats) = read.sizes();
-        let (mut out, mut values) = (vec![Transform::default(); tracks], vec![0.0; floats]);
-        let (mut worst, mut wrong) = (0f32, false);
+        let mut pose = Pose::for_each([&read]);
+        let before = found;
         for row in &poses.rows {
-            player.pose(row[0], &mut out, &mut values);
-            let ours = out.iter().flat_map(|t| t.rotation.iter().chain(&t.translation).chain(&t.scale)).map(|v| (0, *v));
-            assert_eq!(row.len(), 1 + tracks * 10 + floats, "{}", clip.name);
-            for ((kind, ours), theirs) in ours.chain(values.iter().map(|v| (1, *v))).zip(&row[1..]) {
-                let same = ours.to_bits() == theirs.to_bits();
-                let apart = (ours - theirs).abs();
-                wrong |= !same;
-                let further = |than: f32| if apart > than || apart.is_nan() { apart } else { than };
-                let (values, equal, most) = found[kind];
-                found[kind] = (values + 1, equal + u64::from(same), further(most));
-                worst = further(worst);
+            player.pose(&read, row[0], &mut pose);
+            let ours = pose.transforms.iter().flat_map(|transform| <[f32; 10]>::from(*transform)).map(|value| (0, value));
+            let ours: Vec<_> = ours.chain(pose.floats.iter().map(|value| (1, *value))).collect();
+            assert_eq!(row.len(), 1 + ours.len(), "{}", clip.name);
+            for ((kind, ours), theirs) in ours.into_iter().zip(&row[1..]) {
+                let (found, apart) = (&mut found[kind], (ours - theirs).abs());
+                found.values += 1;
+                found.same += u64::from(ours.to_bits() == theirs.to_bits());
+                if apart > found.worst || apart.is_nan() { found.worst = apart }
             }
         }
-        if wrong {
-            off += 1;
-            if off < 6 { println!("{} is {worst} off: {:?}", clip.name, read.header()) }
+        if found.iter().zip(before).any(|(now, before)| now.values - now.same > before.values - before.same) {
+            wrong += 1;
+            println!("{} differs: {:?}", clip.name, read.header());
         }
     }
-    for (kind, (values, equal, worst)) in ["transforms", "floats"].iter().zip(found) {
-        println!("{kind}: {values} values, {} not equal, {worst} off at most", values - equal);
+    for (kind, Found { values, same, worst }) in ["transforms", "floats"].iter().zip(found) {
+        println!("{kind}: {values} values, {} with other bits, {worst} off at most", values - same);
     }
-    println!("{} clips, {off} with a difference, {refused} refused", clips.len());
+    println!("{} clips, {wrong} with a difference, {refused} refused", clips.len());
+    if wrong + only_there > 0 {
+        std::process::exit(2);
+    }
+    true
 }
 
-fn time(mode: &str, clips: &[clips::Clip], passes: usize) {
-    let databases: Vec<_> = clips.iter().map(database).collect();
-    let read: Vec<_> = clips.iter().zip(&databases).filter_map(|(clip, database)| Clip::read(clip, database.as_ref()).ok()).collect();
-    let mut players: Vec<_> = read.iter().map(|clip| (clip, clip.player())).collect();
-    let most = read.iter().map(Clip::sizes).fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)));
-    let (mut out, mut values) = (vec![Transform::default(); most.0], vec![0.0; most.1]);
+/// Poses a second, and the time of the one pose of `open`. These and the numbers of `seek` are as in `original.cpp`.
+const POSES: f32 = 60.0;
+const FIRST: f32 = 0.1;
+
+fn time(mode: &str, clips: &[clips::Clip], passes: usize) -> bool {
+    if !["open", "every", "play", "seek"].contains(&mode) || passes == 0 {
+        return false;
+    }
+    let read: Vec<_> = clips.iter().filter_map(|clip| Clip::read(clip).ok()).collect();
+    let mut pose = Pose::for_each(&read);
+    let mut players: Vec<_> = read.iter().map(|clip| (clip, Player::default())).collect();
+    let mut opener = Player::default();
     let mut bones = 0;
     let mut times: Vec<f64> = (0..passes)
         .map(|_| {
             bones = 0;
             let from = Instant::now();
-            if mode == "read" {
-                for clip in clips {
-                    let database = database(clip);
-                    let Ok(clip) = Clip::read(clip, database.as_ref()) else { continue };
-                    bones += std::hint::black_box(&clip).sizes().0;
-                }
-            }
             if mode == "open" {
-                for clip in clips {
-                    let database = database(clip);
-                    let Ok(clip) = Clip::read(clip, database.as_ref()) else { continue };
-                    let (tracks, floats) = clip.sizes();
-                    clip.player().pose(0.1, &mut out[..tracks], &mut values[..floats]);
-                    bones += tracks;
+                for clip in clips.iter().filter_map(|clip| Clip::read(clip).ok()) {
+                    opener.pose(&clip, FIRST, &mut pose);
+                    bones += clip.sizes().0;
                 }
+                return from.elapsed().as_secs_f64() * 1e3;
             }
-            for (clip, player) in players.iter_mut().filter(|_| mode != "open" && mode != "read") {
-                let (tracks, floats) = clip.sizes();
-                let (out, values) = (&mut out[..tracks], &mut values[..floats]);
+            for (clip, player) in &mut players {
                 let header = clip.header();
                 let duration = header.samples.saturating_sub(1) as f32 / header.rate;
                 let mut seed = 1u32;
-                let poses = if mode == "every" { header.samples } else { ((duration * 60.0) as usize).max(1) };
+                let poses = if mode == "every" { header.samples } else { ((duration * POSES) as usize).max(1) };
                 for n in 0..poses {
-                    match mode {
-                        "every" => player.sample(n, out, values),
-                        "play" => player.pose(n as f32 / 60.0, out, values),
+                    let time = match mode {
+                        "every" => n as f32 / header.rate,
+                        "play" => n as f32 / POSES,
                         _ => {
-                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                            player.pose(duration * (seed >> 8) as f32 / 16777216.0, out, values);
+                            // The high 24 bits of a linear congruential generator, as a part of the duration.
+                            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            duration * (seed >> 8) as f32 / 16_777_216.0
                         }
-                    }
+                    };
+                    player.pose(clip, time, &mut pose);
                 }
-                bones += poses * tracks;
+                bones += poses * clip.sizes().0;
             }
             from.elapsed().as_secs_f64() * 1e3
         })
@@ -162,4 +188,5 @@ fn time(mode: &str, clips: &[clips::Clip], passes: usize) {
     times.sort_by(f64::total_cmp);
     let median = times[times.len() / 2];
     println!("{mode}: median {median:.1} ms, least {:.1}, most {:.1}; {bones} bones, {:.2} ns a bone", times[0], times[times.len() - 1], median * 1e6 / bones as f64);
+    true
 }

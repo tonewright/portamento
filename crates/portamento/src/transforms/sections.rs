@@ -4,11 +4,11 @@
 //! The three parts of a sample: every moving rotation, then translation, then scale.
 
 use crate::bits;
-use crate::bytes::Bytes;
+use crate::bytes::{row, Bytes, WORD};
 use crate::header::Flags;
-use crate::lanes::{best, Lanes, Processor, Work, WIDTH};
+use crate::lanes::{best, Eight, Lanes, Processor, Work, WIDTH};
 use crate::packed::{Pack, Range};
-use crate::timeline::{Segment, Timeline};
+use crate::timeline::Timeline;
 use crate::Error;
 
 /// How rotations are stored.
@@ -53,10 +53,30 @@ impl Section {
     }
 }
 
+/// The numbers of a range: the least `x`, `y` and `z`, then their extents.
+const LIMITS: usize = 6;
+
 impl Sections {
     /// The bytes of one track's range in a segment, and in the clip.
-    const IN_SEGMENT: usize = 6;
-    const IN_CLIP: usize = 24;
+    const IN_SEGMENT: usize = LIMITS;
+    const IN_CLIP: usize = LIMITS * WORD;
+
+    /// The bits of a track's whole floats in a part.
+    fn whole_bits(&self, part: usize) -> u32 {
+        let components = if part == 0 && self.rotations == Rotations::Whole { 4 } else { 3 };
+        components * bits::WHOLE
+    }
+
+    /// Whether every segment's sample has room for the parts that are whole floats. Packed ones are counted by their
+    /// formats.
+    pub fn fit(&self, timeline: &Timeline) -> bool {
+        timeline.segments.iter().all(|segment| {
+            let [moved, scaled] = segment.starts;
+            let sizes = [moved, scaled - moved, segment.pose_bits - scaled];
+            let parts = self.parts.iter().zip(sizes).enumerate();
+            parts.into_iter().all(|(n, (part, size))| part.packed || part.tracks as u64 * u64::from(self.whole_bits(n)) <= u64::from(size))
+        })
+    }
 
     pub fn new(rotations: Rotations, flags: Flags, moving: [usize; 3]) -> Self {
         let packed = [rotations == Rotations::Packed, flags.packed_translations(), flags.packed_scales()];
@@ -83,7 +103,7 @@ impl Sections {
         (0..3).map(|part| self.slots(part)).sum()
     }
 
-    /// Where the ranges of a segment at `data` begin. Its formats come first.
+    /// Where the ranges of a segment at `data` begin. Its formats come first, and the ranges at an even place.
     fn ranges_at(&self, data: usize) -> usize {
         (data + self.packed()).next_multiple_of(2)
     }
@@ -91,7 +111,7 @@ impl Sections {
     /// Where the samples of a segment at `data` begin.
     pub fn samples_at(&self, data: usize, has_ranges: bool) -> usize {
         let ranges = if has_ranges { self.packed() * Self::IN_SEGMENT } else { 0 };
-        (self.ranges_at(data) + ranges).next_multiple_of(4)
+        (self.ranges_at(data) + ranges).next_multiple_of(WORD)
     }
 
     pub fn clip_ranges(&self, bytes: Bytes) -> Result<Vec<Range<3>>, Error> {
@@ -103,22 +123,49 @@ impl Sections {
                 continue;
             }
             let size = part.tracks * Self::IN_CLIP;
-            ranges.extend(bytes.slice(at, size)?.chunks(WIDTH * Self::IN_CLIP).map(|bytes| Range::read(bytes, n == 0)));
+            ranges.extend(bytes.slice(at, size)?.chunks(WIDTH * Self::IN_CLIP).map(if n == 0 { range_by_fours } else { range_by_track }));
             at += size;
         }
         Ok(ranges)
     }
 
     /// How every eight tracks are packed in one segment.
-    pub fn packs(&self, timeline: &Timeline, segment: usize, raw_mark: u8, out: &mut [Pack<3>]) {
-        best(Prepare { sections: self, timeline, segment: &timeline.segments[segment], raw_mark, out });
+    pub fn packs(&self, timeline: &Timeline, segment: u32, raw_mark: u8, out: &mut [Pack<3>]) {
+        best(Prepare { sections: self, timeline, segment, raw_mark, out });
     }
+}
+
+/// Up to eight tracks of `N` floats each, one float of up to four tracks after another.
+pub(super) fn by_fours<const N: usize>(bytes: &[u8]) -> [Eight; N] {
+    let mut floats = [Eight::default(); N];
+    for (half, four) in bytes.chunks(4 * N * WORD).enumerate() {
+        for (eight, bytes) in floats.iter_mut().zip(four.chunks_exact(four.len() / N)) {
+            eight.0[half * 4..][..4].copy_from_slice(&row(bytes));
+        }
+    }
+    floats
+}
+
+fn range_by_fours(bytes: &[u8]) -> Range<3> {
+    let [x, y, z, to_x, to_y, to_z] = by_fours(bytes);
+    Range { min: [x, y, z], extent: [to_x, to_y, to_z] }
+}
+
+fn range_by_track(bytes: &[u8]) -> Range<3> {
+    let mut range = Range::default();
+    for (n, track) in bytes.chunks_exact(Sections::IN_CLIP).enumerate() {
+        let (min, extent) = track.split_at(Sections::IN_CLIP / 2);
+        for ((into, from), (to, extent)) in range.min.iter_mut().zip(row(min)).zip(range.extent.iter_mut().zip(row(extent))) {
+            (into.0[n], to.0[n]) = (from, extent);
+        }
+    }
+    range
 }
 
 struct Prepare<'a> {
     sections: &'a Sections,
     timeline: &'a Timeline<'a>,
-    segment: &'a Segment,
+    segment: u32,
     raw_mark: u8,
     out: &'a mut [Pack<3>],
 }
@@ -128,17 +175,18 @@ impl Work for Prepare<'_> {
     fn run<P: Processor>(self) {
         let Self { sections, timeline, segment, raw_mark, mut out } = self;
         let has_ranges = timeline.segments.len() > 1;
-        let mut formats = &timeline.bytes[segment.data..];
-        let mut ranges = &timeline.bytes[sections.ranges_at(segment.data)..];
+        let (bytes, data) = timeline.data(segment);
+        let starts = timeline.segments[segment as usize].starts;
+        let mut formats = &bytes[data..];
+        let mut ranges = &bytes[sections.ranges_at(data)..];
         for (n, part) in sections.parts.iter().enumerate() {
-            let mut at = if n == 0 { 0 } else { segment.starts[n - 1] };
+            let mut at = if n == 0 { 0 } else { starts[n - 1] };
             let own;
             (own, out) = out.split_at_mut(part.eights());
             if !part.packed {
-                let components = if n == 0 && sections.rotations == Rotations::Whole { 4 } else { 3 };
+                let step = sections.whole_bits(n);
                 for (eight, out) in own.iter_mut().enumerate() {
                     let tracks = (part.tracks - eight * WIDTH).min(WIDTH) as u32;
-                    let step = components * bits::WHOLE;
                     *out = Pack { at: std::array::from_fn(|n| at.wrapping_add(n as u32 * step)), raw: ((1u32 << tracks) - 1) as u8, ..Pack::default() };
                     at = at.wrapping_add(tracks * step);
                 }
@@ -195,9 +243,9 @@ fn segment_range<P: Processor, const BY_COMPONENT: bool>(ranges: &[u8], formats:
     let still = Lanes::from_bytes(formats).is_zero();
     let value = |c: usize| {
         let (high, low) = if BY_COMPONENT { (rows[c * 2], rows[c * 2 + 1]) } else { (rows[c * 2 + 1], rows[c * 2]) };
-        (high * Lanes::splat(256.0) + low) * Lanes::splat(1.0 / 65535.0)
+        (high * Lanes::splat(256.0) + low) * Lanes::splat(1.0 / f32::from(u16::MAX))
     };
-    let byte = Lanes::splat(1.0 / 255.0);
+    let byte = Lanes::splat(1.0 / f32::from(u8::MAX));
     Range {
         min: std::array::from_fn(|c| (rows[c] * byte).or_where(still, value(c)).0),
         extent: std::array::from_fn(|c| (rows[c + 3] * byte).or_where(still, Lanes::splat(0.0)).0),

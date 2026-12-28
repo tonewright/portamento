@@ -3,21 +3,23 @@
 
 //! Which samples a time falls between, and where their bits are.
 
-use crate::bytes::Bytes;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::bytes::{Bytes, WORD};
 use crate::database::{Database, Tier};
 use crate::{Error, Header};
 
 /// A run of samples that share their formats and ranges.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Segment {
     /// Its first sample.
     first: u32,
     /// The size of one sample of every track.
-    pose_bits: u32,
+    pub pose_bits: u32,
     /// Where the translations' and the scales' bits begin in a sample.
     pub starts: [u32; 2],
     /// Where its formats and ranges are, which its samples follow.
-    pub data: usize,
+    data: usize,
     /// Its samples.
     stream: usize,
     /// Where samples are left out: a bit for each sample it holds itself, the first in the highest.
@@ -39,10 +41,12 @@ pub(crate) struct Span {
     pub alpha: f32,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Timeline<'a> {
+    /// Another number for each clip that is read, by which a player knows that it was given another one.
+    pub id: u64,
     /// The tracks' buffer from the header of their own kind on, which offsets count from.
-    pub bytes: &'a [u8],
+    bytes: &'a [u8],
     bulk: [&'a [u8]; 2],
     samples: u32,
     rate: f32,
@@ -64,8 +68,19 @@ pub(crate) struct Layout<F> {
     pub samples_at: F,
 }
 
-/// The most samples a segment can have where a bit stands for each.
+/// The most samples a segment can have where a bit stands for each, and the last of them.
 const MOST_KEPT: u32 = u32::BITS;
+const LAST_KEPT: u32 = MOST_KEPT - 1;
+
+/// Four words say what a segment is, and a fifth which samples it holds, where some are left out.
+const SEGMENT_ROW: usize = 4 * WORD;
+const STRIPPED_ROW: usize = 5 * WORD;
+
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Only that no two are alike matters.
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 impl<'a> Timeline<'a> {
     pub fn read(
@@ -89,12 +104,12 @@ impl<'a> Timeline<'a> {
             }
             (false, _) => None,
         };
-        let size = if stripped { 20 } else { 16 };
-        let headers = source.slice(layout.headers, layout.segments.checked_mul(size).ok_or(Error::Truncated)?)?;
-        let firsts = if layout.segments > 1 { source.slice(layout.firsts, layout.segments * 4)? } else { &[0; 4] };
+        let size = if stripped { STRIPPED_ROW } else { SEGMENT_ROW };
+        let headers = source.rows(layout.headers, layout.segments, size)?;
+        let firsts = if layout.segments > 1 { source.rows(layout.firsts, layout.segments, WORD)? } else { &[0; WORD] };
 
         let mut segments: Vec<Segment> = Vec::with_capacity(layout.segments);
-        for (n, (row, first)) in headers.chunks_exact(size).zip(firsts.chunks_exact(4)).enumerate() {
+        for (n, (row, first)) in headers.chunks_exact(size).zip(firsts.chunks_exact(WORD)).enumerate() {
             let [pose_bits, rotation_bits, translation_bits, data] = Bytes(row).u32s(0)?;
             let first = Bytes(first).u32(0)?;
             let data = data as usize;
@@ -107,12 +122,13 @@ impl<'a> Timeline<'a> {
                 starts: [rotation_bits, rotation_bits.saturating_add(translation_bits)],
                 data,
                 stream: (layout.samples_at)(data),
-                kept: if stripped { Bytes(row).u32(16)? } else { 0 },
+                kept: if stripped { Bytes(row).u32(SEGMENT_ROW)? } else { 0 },
                 tiers: database.map_or_else(Default::default, |(database, clip)| database.tiers(clip, n as u32)),
             });
         }
         let bulk = database.map_or([&[] as &[u8]; 2], |(database, _)| database.bulk);
         let timeline = Self {
+            id: next_id(),
             bytes,
             bulk,
             samples,
@@ -130,6 +146,7 @@ impl<'a> Timeline<'a> {
     pub fn plain(header: &Header, bytes: &'a [u8], stream: usize, pose_bits: u32) -> Result<Self, Error> {
         let segment = Segment { first: 0, pose_bits, starts: [0; 2], data: 0, stream, kept: 0, tiers: Default::default() };
         let timeline = Self {
+            id: next_id(),
             bytes,
             bulk: [&[]; 2],
             samples: header.samples as u32,
@@ -217,10 +234,10 @@ impl<'a> Timeline<'a> {
             segment.tiers.iter().fold(segment.kept, |all, tier| all | tier.kept)
         };
         // The nearest samples there are, one at or before the first and one at or after the second.
-        let (before, after) = (have(keys[0]) & (u32::MAX << (31 - keys[0].index)), have(keys[1]) & (u32::MAX >> keys[1].index));
+        let (before, after) = (have(keys[0]) & (u32::MAX << (LAST_KEPT - keys[0].index)), have(keys[1]) & (u32::MAX >> keys[1].index));
         let keys = [
-            Key { index: 31 - before.trailing_zeros().min(31), ..keys[0] },
-            Key { index: after.leading_zeros().min(31), ..keys[1] },
+            Key { index: LAST_KEPT - before.trailing_zeros().min(LAST_KEPT), ..keys[0] },
+            Key { index: after.leading_zeros().min(LAST_KEPT), ..keys[1] },
         ];
         let [first, second] = keys.map(|key| self.segments[key.segment as usize].first + key.index);
         let alpha = match second.checked_sub(first) {
@@ -232,23 +249,30 @@ impl<'a> Timeline<'a> {
     }
 
     fn segment_of(&self, sample: u32) -> usize {
-        // Segments are about equally long, so the guess is off by one at most in tracks the original wrote.
+        // Segments are about equally long, so a guess is right or next to it in tracks the original wrote.
         let guess = (u64::from(sample) * self.segments.len() as u64 / u64::from(self.samples)) as usize;
-        let mut segment = guess.min(self.segments.len() - 1);
-        while self.segments[segment].first > sample {
-            segment -= 1;
+        let guess = guess.min(self.segments.len() - 1);
+        let holds = |segment: usize| self.segments[segment].first <= sample && self.segments.get(segment + 1).is_none_or(|next| next.first > sample);
+        if holds(guess) {
+            guess
+        } else if guess > 0 && holds(guess - 1) {
+            guess - 1
+        } else {
+            // The first segment begins at the first sample.
+            self.segments.partition_point(|segment| segment.first <= sample) - 1
         }
-        while self.segments.get(segment + 1).is_some_and(|next| next.first <= sample) {
-            segment += 1;
-        }
-        segment
+    }
+
+    /// The buffer a segment is in, and where its formats and ranges begin there.
+    pub fn data(&self, segment: u32) -> (&'a [u8], usize) {
+        (self.bytes, self.segments[segment as usize].data)
     }
 
     /// The buffer a sample is in, and its first bit there.
     pub fn stream(&self, key: Key) -> (&'a [u8], usize) {
         let segment = &self.segments[key.segment as usize];
         let (bytes, at, nth) = if self.stripped {
-            let mask = (1 << 31) >> key.index;
+            let mask = (1 << LAST_KEPT) >> key.index;
             let tier = segment.tiers.iter().position(|tier| tier.kept & mask != 0);
             let (bytes, at, kept) = match tier {
                 Some(n) => (self.bulk[n], segment.tiers[n].at as usize, segment.tiers[n].kept),
@@ -259,34 +283,5 @@ impl<'a> Timeline<'a> {
             (self.bytes, segment.stream, key.index)
         };
         (&bytes[at..], nth as usize * segment.pose_bits as usize)
-    }
-}
-
-/// The last two samples decoded. Playing forwards or backwards decodes each sample once, however many poses fall
-/// between two of them.
-#[derive(Debug)]
-pub(crate) struct Recent<T> {
-    slots: [(Option<Key>, Vec<T>); 2],
-}
-
-impl<T: Copy + Default> Recent<T> {
-    pub fn new(len: usize) -> Self {
-        Self { slots: std::array::from_fn(|_| (None, vec![T::default(); len])) }
-    }
-
-    /// Both samples of a span, decoding what is not at hand. The second is not looked at where `alpha` is 0.
-    pub fn load(&mut self, span: &Span, mut decode: impl FnMut(Key, &mut [T])) -> [&[T]; 2] {
-        let [first, second] = span.keys;
-        if self.slots[0].0 != Some(first) && (self.slots[1].0 == Some(first) || self.slots[0].0 == Some(second)) {
-            self.slots.swap(0, 1);
-        }
-        let wanted = if span.alpha == 0.0 { 1 } else { 2 };
-        for ((held, values), key) in self.slots.iter_mut().zip([first, second]).take(wanted) {
-            if *held != Some(key) {
-                decode(key, values);
-                *held = Some(key);
-            }
-        }
-        [&self.slots[0].1, &self.slots[1].1]
     }
 }

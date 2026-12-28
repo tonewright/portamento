@@ -8,7 +8,8 @@ use super::{Baseline, Eight, Places, Processor, Work, WIDTH};
 use crate::bits::{tail, MOST};
 use std::arch::x86_64::*;
 
-/// Only [`Avx2::run`] names it as the processor of a [`Work`], so its methods run where AVX2 is.
+/// `lanes` keeps it to itself, and names it as the processor of a [`Work`] in [`Avx2::run`] alone, so its methods run where
+/// AVX2 is.
 #[derive(Clone, Copy)]
 pub struct Avx2;
 
@@ -43,6 +44,7 @@ struct Moves {
 
 /// One for each number of bits a component, times eight, and the bits before the first one in its byte.
 static MOVES: [Moves; 256] = {
+    // A byte with its high bit set is moved nowhere, and leaves a zero.
     let mut all = [Moves { bytes: [0x80; 16], before: [0; 16] }; 256];
     let mut n = 0;
     while n <= MOST as usize * 8 + 7 {
@@ -103,6 +105,7 @@ fn both(low: &[u8; 16], high: &[u8; 16]) -> __m256i {
 /// The three components of two tracks, each in the high bits of a lane of its own.
 #[inline(always)]
 fn aligned(stream: &[u8], ([first, second], bits): ([usize; 2], [u8; 2])) -> __m256 {
+    // There are never as many as 32 bits, but the compiler needs to see that the place is inside.
     let low = &MOVES[usize::from(bits[0] % 32) * 8 + first % 8];
     let high = &MOVES[usize::from(bits[1] % 32) * 8 + second % 8];
     // SAFETY: the processor has AVX2.

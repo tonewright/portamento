@@ -2,70 +2,62 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::sections::{Rotations, Sections};
+use super::vectors::{dot, held, normalized, stored, with_w, Vectors};
 use super::{Transform, Transforms};
 use crate::bits;
+use crate::kept::Kept;
 use crate::lanes::{best, Baseline, Eight, Lanes, Processor, Work, WIDTH};
-use crate::packed::{dot, held, normalized, stored, with_w, Vectors, Pack, Range};
-use crate::timeline::{Recent, Span, Timeline};
+use crate::packed::{Pack, Range};
+use crate::timeline::{Key, Span, Timeline};
 
-/// Decodes poses of one clip.
-#[derive(Debug)]
-pub struct Player<'c, 'a> {
-    clip: &'c Transforms<'a>,
-    /// How the tracks are packed in the segment decoded last.
-    packs: Vec<Pack<3>>,
-    segment: Option<u32>,
-    /// Whether any track there is whole floats.
-    has_raw: bool,
-    recent: Recent<Vectors>,
-}
+/// Decodes poses of [`Transforms`].
+///
+/// It keeps the samples it decoded last, and decodes them again only when it is given another clip. So keep one for each clip
+/// that plays, or for each thread that goes through many clips: its memory is used again.
+#[derive(Clone, Debug, Default)]
+pub struct TransformPlayer(Kept<3, Vectors>);
 
-impl<'c, 'a> Player<'c, 'a> {
-    pub(super) fn new(clip: &'c Transforms<'a>) -> Self {
-        let eights = clip.sections.eights();
-        Self { clip, packs: vec![Pack::default(); eights], segment: None, has_raw: false, recent: Recent::new(eights) }
+impl TransformPlayer {
+    /// A player that has decoded nothing yet.
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// The pose at a time in seconds, blended from the samples around it. A time outside the clip gives the nearest
+    /// The pose of `clip` at a time in seconds, blended from the samples around it. A time outside the clip gives the nearest
     /// one inside.
     ///
     /// # Panics
     ///
     /// If `out` does not hold as many transforms as the clip has tracks.
-    pub fn pose(&mut self, time: f32, out: &mut [Transform]) {
-        out.copy_from_slice(&self.clip.still);
-        if let Some(timeline) = &self.clip.timeline {
-            self.place(timeline, &timeline.at(time), out);
-        }
+    #[track_caller]
+    pub fn pose(&mut self, clip: &Transforms, time: f32, out: &mut [Transform]) {
+        self.place(clip, |timeline| timeline.at(time), out);
     }
 
-    /// The pose of one sample. One past the last gives the last.
+    /// The pose of `clip` at one of its samples. A sample that was left out of the clip is blended from its neighbours, and a
+    /// number past the last sample gives the last.
     ///
     /// # Panics
     ///
     /// If `out` does not hold as many transforms as the clip has tracks.
-    pub fn sample(&mut self, sample: usize, out: &mut [Transform]) {
-        out.copy_from_slice(&self.clip.still);
-        if let Some(timeline) = &self.clip.timeline {
-            self.place(timeline, &timeline.sample(sample), out);
-        }
+    #[track_caller]
+    pub fn sample(&mut self, clip: &Transforms, sample: usize, out: &mut [Transform]) {
+        self.place(clip, |timeline| timeline.sample(sample), out);
     }
 
-    fn place(&mut self, timeline: &Timeline, span: &Span, out: &mut [Transform]) {
-        let Self { clip, packs, segment, has_raw, recent } = self;
-        let [first, second] = recent.load(span, |key, values| {
-            if *segment != Some(key.segment) {
-                clip.sections.packs(timeline, key.segment as usize, clip.header.version.raw_mark(), packs);
-                *has_raw = packs.iter().any(|pack| pack.raw != 0);
-                *segment = Some(key.segment);
-            }
+    #[track_caller]
+    fn place(&mut self, clip: &Transforms, when: impl Fn(&Timeline) -> Span, out: &mut [Transform]) {
+        clip.check(out);
+        out.copy_from_slice(&clip.still);
+        let Some(timeline) = &clip.timeline else { return };
+        let (span, sections) = (when(timeline), &clip.sections);
+        let prepare = |segment, packs: &mut [_]| sections.packs(timeline, segment, clip.header.version.raw_mark(), packs);
+        let decode = |packs: &[_], key: Key, out: &mut [_]| {
             let (stream, from) = timeline.stream(key);
-            best(Decode { sections: &clip.sections, ranges: &clip.ranges, packs, stream, from, out: &mut *values });
-            if *has_raw {
-                decode_raw(&clip.sections, packs, stream, from, values);
-            }
-        });
-
+            best(Decode { sections, ranges: &clip.ranges, packs, stream, from, out: &mut *out });
+            decode_raw(sections, packs, stream, from, out);
+        };
+        let [first, second] = self.0.load(timeline, sections.eights(), &span, prepare, decode);
         best(Blend { clip, first, second, alpha: span.alpha, out });
     }
 }
@@ -135,7 +127,7 @@ impl Work for Blend<'_> {
         let mut samples = first.iter().zip(second);
         for (tracks, (first, second)) in rotated.chunks(WIDTH).zip(samples.by_ref()) {
             let first = held::<P>(*first);
-            let between = if still { at_first(first) } else { between_rotations(first, held(*second), alpha) };
+            let between = if still { unblended(first) } else { between_rotations(first, held(*second), alpha) };
             for (track, rotation) in tracks.iter().zip(P::transposed(stored(normalized(between)))) {
                 out[*track as usize].rotation = rotation;
             }
@@ -143,7 +135,7 @@ impl Work for Blend<'_> {
         let mut vectors = |tracks: &[u32], part: fn(&mut Transform) -> &mut [f32; 3]| {
             for (tracks, (first, second)) in tracks.chunks(WIDTH).zip(samples.by_ref()) {
                 let first = held::<P>(*first);
-                let between = if still { at_first(first) } else { between_vectors(first, held(*second), alpha) };
+                let between = if still { unblended(first) } else { between_vectors(first, held(*second), alpha) };
                 for (track, [x, y, z, _]) in tracks.iter().zip(P::transposed(stored(between))) {
                     *part(&mut out[*track as usize]) = [x, y, z];
                 }
@@ -155,16 +147,14 @@ impl Work for Blend<'_> {
 }
 
 #[inline(always)]
+fn unblended<P: Processor>([x, y, z, w]: [Lanes<P>; 4]) -> [Lanes<P>; 4] {
+    [x.unblended(), y.unblended(), z.unblended(), w.unblended()]
+}
+
+#[inline(always)]
 fn between_vectors<P: Processor>(from: [Lanes<P>; 4], to: [Lanes<P>; 4], alpha: Lanes<P>) -> [Lanes<P>; 4] {
     let ([x, y, z, w], [to_x, to_y, to_z, to_w]) = (from, to);
     [x.lerp(to_x, alpha), y.lerp(to_y, alpha), z.lerp(to_z, alpha), w.lerp(to_w, alpha)]
-}
-
-/// What blending gives at the first of two samples, which leaves no zero negative.
-#[inline(always)]
-fn at_first<P: Processor>([x, y, z, w]: [Lanes<P>; 4]) -> [Lanes<P>; 4] {
-    let zero = Lanes::splat(0.0);
-    [x + zero, y + zero, z + zero, w + zero]
 }
 
 /// The straight line between two rotations, the shorter way around, and not yet of unit length.

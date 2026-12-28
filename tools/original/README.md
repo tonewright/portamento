@@ -8,7 +8,7 @@ You need Windows, Visual Studio's C++ compiler, and the folder `AnimeStudio.ACL/
 HoYoverse's changes. The compiler refuses one line of it: in `acl/decompression/impl/decompression.hoyo.h`, write
 `const_cast` for the `bit_cast` that takes `const` away.
 
-In a developer command prompt, with `ACL` set to that folder:
+In a developer command prompt, in the folder `tools/original`, with `ACL` set to that folder of AnimeStudio:
 
 ```bat
 cl /O2 /Ob3 /arch:AVX2 /std:c++17 /EHsc /DNDEBUG /I %ACL% original.cpp /Fe:original.exe
@@ -16,13 +16,17 @@ cl /O2 /std:c++17 /EHsc /DNDEBUG /DEVERY_FORMAT /I %ACL% original.cpp /Fe:every-
 cl /O2 /std:c++17 /EHsc /DNDEBUG /I %ACL% make.cpp /Fe:make.exe
 ```
 
+By default the original leaves out clips of whole floats, which makes it faster. `EVERY_FORMAT` puts them back, for the
+clips of the tests.
+
 Build `make.exe` from a copy whose `acl/core/compressed_tracks_version.h` has `latest = v02_01_99_2`. As it is, that
 version of the library stamps its clips with HoYoverse's version but writes the ordinary layout.
 
-| To | Run |
-| :--- | :--- |
-| Make the clips of the tests again | `make clips/made.pack`, then `every-format dump clips/made.pack clips/made.poses` |
-| Compare a file of clips | `original dump <pack> <poses>`, then `bench compare <pack> <poses>` |
-| Time a file of clips | `original every <pack>` beside `bench every <pack>`, or `play`, `seek` and `open` |
+To make the clips of the tests again:
 
-[`tools/clips`](../clips/src/lib.rs) says how a file of clips is laid out.
+```bat
+make ..\clips\made.pack
+every-format dump ..\clips\made.pack ..\clips\made.poses
+```
+
+[Benchmarks](../../docs/BENCHMARKS.md#run-it-again) says how to compare and time a file of clips.

@@ -30,20 +30,24 @@ one, `w` follows from them.
 ## Interface
 
 **A clip is read, then played.** `Transforms::read` checks the headers and that each sample lies inside the buffer. The clip
-borrows the bytes and never changes, so threads can share it. `player` makes the part that changes.
+borrows the bytes and does not change when it plays, so threads can share it. What changes is in the player.
 
 **A player remembers.** It holds the last two samples it decoded, and how the segment they lie in is packed. Where a game
 shows more poses a second than the clip has samples, most of them need no decoding, only a blend. Poses in any other
 order are as right, and slower.
 
-**You own the pose.** `pose` writes to the slice you pass, and takes no memory. A slice of the wrong length is a mistake in
-the program, not in a file, so it panics.
+**A player belongs to no clip.** You pass the clip with each pose, and the player notices when it is another one. So a
+program can keep a clip and its player side by side, and a thread that goes through thousands of clips needs one player,
+whose memory is used again.
 
-**Transforms and floats are apart.** They share the timeline, the database and the unpacking. A pose of bones and a row of
-numbers have nothing to share beyond that, so there is no trait over both.
+**You own the pose.** `pose` writes to the slice you pass. A slice of the wrong length is a mistake in the program, not in
+a file, so it panics.
 
-**A damaged clip may give a wrong pose.** Reading checks what keeps decoding inside the buffers, not every byte: a wrong
-number of bits in a track counts as none. `Header::verify` finds a changed byte, but has to read them all.
+**Transforms and floats are apart.** They share the timeline, the database, the unpacking and what a player keeps. A pose
+of bones and a row of numbers have nothing to share beyond that, so there is no trait over both.
+
+**A damaged clip may give a wrong pose.** Reading checks what keeps decoding inside the buffers and its memory in
+proportion to them, not every byte. `Header::verify` finds a changed byte, but has to read them all.
 
 ## Speed
 
@@ -64,5 +68,10 @@ processor's cache.
 ## Exactness
 
 The order of additions, and where the original multiplies by a rounded inverse rather than divide, change the last bit
-of a value. Portamento does each in the original's order, and uses no fused multiply-add, which the original does not
-either. The tests hold every kind of clip to the original's own output, and every kind of processor to plain arithmetic.
+of a value. Portamento does each in the original's order. It uses no fused multiply-add, as the original does not. The
+tests hold every kind of clip to the original's own output, and every kind of processor to plain arithmetic.
+
+**One kind of clip decodes differently: floats of version 8**, the first of ACL 2.1, whose release has version 10. A track
+names its number of bits by its place in a list, and the list changed with version 9. The original's decoder uses the new
+list for version 8 too, and gives noise. Portamento uses the old one. In every such clip measured, only that adds up to
+the size of a sample which the clip states, and it makes the curves smooth. HoYoverse's games have some of them.

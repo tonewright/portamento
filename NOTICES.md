@@ -6,7 +6,7 @@ ships Portamento must carry these notices.
 - **[Animation Compression Library](https://github.com/nfrechette/acl)** (ACL), whose format this library reads and whose
   decoder it was written from and is tested against, and **[Realtime Math](https://github.com/nfrechette/rtm)**, which
   ACL computes with. MIT licence, Copyright (c) 2017 Nicholas Frechette & Animation Compression Library contributors,
-  and Copyright (c) 2018 Nicholas Frechette & Realtime Math contributors.
+  and Copyright (c) 2018 Nicholas Frechette.
 - **[AnimeStudio](https://github.com/Escartem/AnimeStudio)**, from whose copy of ACL the layout of HoYoverse's version was
   learnt. MIT licence, Copyright (c) 2024 Razmoth, Copyright (c) 2025-2026 hrothgar, Copyright (c) 2025-2026 Escartem.
 

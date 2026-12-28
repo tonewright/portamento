@@ -5,49 +5,76 @@
 
 use crate::Error;
 
+/// The size of a number, whole or not.
+pub(crate) const WORD: usize = 4;
+
+/// The size and the hash that begin a buffer. The hash covers what follows them.
+pub(crate) const SEAL: usize = 2 * WORD;
+
 #[derive(Clone, Copy)]
 pub(crate) struct Bytes<'a>(pub &'a [u8]);
 
 impl<'a> Bytes<'a> {
-    pub fn array<const N: usize>(self, at: usize) -> Result<[u8; N], Error> {
-        self.0.get(at..).and_then(|rest| rest.first_chunk()).copied().ok_or(Error::Truncated)
-    }
-
     pub fn u32(self, at: usize) -> Result<u32, Error> {
-        self.array(at).map(u32::from_le_bytes)
+        self.u32s(at).map(|[value]| value)
     }
 
     /// `N` consecutive `u32`s.
+    #[inline(always)]
     pub fn u32s<const N: usize>(self, at: usize) -> Result<[u32; N], Error> {
-        let bytes = self.slice(at, N * 4)?;
-        Ok(std::array::from_fn(|n| u32::from_le_bytes([bytes[n * 4], bytes[n * 4 + 1], bytes[n * 4 + 2], bytes[n * 4 + 3]])))
+        let (bytes, mut values) = (self.slice(at, N * WORD)?, [0; N]);
+        for (value, word) in values.iter_mut().zip(words(bytes)) {
+            *value = word;
+        }
+        Ok(values)
     }
 
+    #[inline(always)]
     pub fn slice(self, at: usize, size: usize) -> Result<&'a [u8], Error> {
         self.0.get(at..).and_then(|rest| rest.get(..size)).ok_or(Error::Truncated)
+    }
+
+    /// `count` rows of `size` bytes.
+    pub fn rows(self, at: usize, count: usize, size: usize) -> Result<&'a [u8], Error> {
+        self.slice(at, count.checked_mul(size).ok_or(Error::Truncated)?)
     }
 
     /// Everything from an offset on.
     pub fn from(self, at: usize) -> Result<Bytes<'a>, Error> {
         self.0.get(at..).map(Bytes).ok_or(Error::Truncated)
     }
+
+    /// Take `size` bytes from the front.
+    pub fn take(&mut self, size: usize) -> Result<&'a [u8], Error> {
+        let (taken, rest) = self.0.split_at_checked(size).ok_or(Error::Truncated)?;
+        self.0 = rest;
+        Ok(taken)
+    }
 }
 
-/// The floats of a slice whose length is a multiple of four.
-pub(crate) fn floats(bytes: &[u8]) -> impl ExactSizeIterator<Item = f32> + '_ {
-    bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+/// The whole words of a slice.
+#[inline(always)]
+pub(crate) fn words(bytes: &[u8]) -> impl ExactSizeIterator<Item = u32> + '_ {
+    bytes.as_chunks::<WORD>().0.iter().map(|word| u32::from_le_bytes(*word))
 }
 
 /// Up to four floats, with zeros after them.
 #[inline(always)]
 pub(crate) fn row(bytes: &[u8]) -> [f32; 4] {
-    let whole = |bytes: &[u8; 16]| std::array::from_fn(|n| f32::from_bits(u32::from_le_bytes([bytes[n * 4], bytes[n * 4 + 1], bytes[n * 4 + 2], bytes[n * 4 + 3]])));
-    match bytes.first_chunk() {
-        Some(bytes) => whole(bytes),
-        None => {
-            let mut padded = [0; 16];
-            padded[..bytes.len()].copy_from_slice(bytes);
-            whole(&padded)
-        }
-    }
+    let mut padded = [0; 4 * WORD];
+    let bytes = bytes.first_chunk().unwrap_or_else(|| {
+        padded[..bytes.len()].copy_from_slice(bytes);
+        &padded
+    });
+    let words = bytes.as_chunks::<WORD>().0;
+    [0, 1, 2, 3].map(|n| f32::from_le_bytes(words[n]))
+}
+
+/// Whether the hash that begins a buffer is that of its content. It is FNV-1a.
+pub(crate) fn is_intact(bytes: &[u8]) -> bool {
+    const START: u32 = 0x811c_9dc5;
+    const PRIME: u32 = 0x0100_0193;
+    let Ok([size, hash]) = Bytes(bytes).u32s(0) else { return false };
+    let content = bytes.get(SEAL..size as usize);
+    content.is_some_and(|content| content.iter().fold(START, |hash, byte| (hash ^ u32::from(*byte)).wrapping_mul(PRIME)) == hash)
 }

@@ -21,8 +21,10 @@ Many Unreal and Unity games compress their animations with the [Animation Compre
 Library](https://github.com/nfrechette/acl) (ACL). Portamento reads those clips, and gives the pose of every bone at any
 time.
 
-- **Fast.** It plays clips [4.8 to 7 times as fast](#performance) as the original C++ decoder.
-- **Exact.** Every value is the original's to the last bit, compared over 27 million of them.
+- **Fast.** It plays clips [4.5 to 6.8 times as fast](#performance) as the original C++ decoder, and jumps about in them
+  twice as fast.
+- **Exact.** Every value has the original's bits, compared over 27 million of them, but in [the clips that the original
+  misreads](docs/DESIGN.md#exactness).
 - **Safe with untrusted files.** A damaged file gives an error or a wrong pose, never a crash. Every reader is fuzzed.
 - **Small.** Pure Rust with one dependency, and no C++ compiler. You pass bytes in and choose the buffer for the pose.
 
@@ -37,22 +39,33 @@ Before 1.0 any minor version may change the interface, and the [changelog](CHANG
 not on crates.io. It needs Rust 1.88 or later and a 64-bit system. It uses AVX2 where the processor has it, and gives the
 same bits where it does not.
 
+It needs the compiler's optimisations: it is eight times slower when built for size, and a hundred times slower with none.
+If your program is built in such a way, add this to the `Cargo.toml` of your workspace:
+
+```toml
+[profile.dev.package.portamento]
+opt-level = 3
+
+[profile.release.package.portamento]
+opt-level = 3
+```
+
 ## Examples
 
 Print where each bone of a clip is, sixty times a second:
 
 ```rust,no_run
-use portamento::{Transform, Transforms};
+use portamento::{Transform, TransformPlayer, Transforms};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let file = std::fs::read("walk.acl")?;
     let clip = Transforms::read(&file, None)?;
 
-    let mut player = clip.player();
+    let mut player = TransformPlayer::new();
     let mut pose = vec![Transform::default(); clip.tracks()];
     let frames = (clip.header().duration() * 60.0) as u32;
     for frame in 0..=frames {
-        player.pose(frame as f32 / 60.0, &mut pose);
+        player.pose(&clip, frame as f32 / 60.0, &mut pose);
         for (bone, Transform { rotation, translation, scale }) in pose.iter().enumerate() {
             println!("{frame} {bone}: {rotation:?} {translation:?} {scale:?}");
         }
@@ -64,13 +77,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 A transform is relative to the bone's parent. ACL stores no names and no skeleton: which bone a track moves is for the
 engine's own files to say.
 
+Many threads can read one clip. Give each thread a player of its own, and use it for one clip after another: it takes no
+new memory.
+
 | Task | Start with |
 | :--- | :--- |
 | See what a buffer holds, and where the next one begins | `Header::read` |
-| Decode bones | `Transforms::read`, `player`, `pose` |
-| Decode curves, such as a face's | `Floats::read`, `player`, `pose` |
-| Get the samples as they were stored | `sample` in place of `pose` |
-| Decode a clip whose samples were split off | `Database::read`, and give it to either `read` |
+| Decode bones | `Transforms::read`, `TransformPlayer::pose` |
+| Decode curves, such as a face's | `Floats::read`, `FloatPlayer::pose` |
+| Get every sample once | `sample` in place of `pose` |
+| Decode a clip whose samples were split off | `DatabaseHeader::read`, `Database::read`, and give it to either `read` |
+| Decode a clip made for a skeleton's own pose at rest | `Header::has_plain_rest`, `Transforms::rest_at` |
 | Tell whether a buffer was damaged | `Header::verify`, `Database::verify` |
 
 Run `cargo doc --open` in a checkout for the full API.
@@ -79,16 +96,16 @@ Run `cargo doc --open` in a checkout for the full API.
 <summary><strong>Clips with a database</strong> · Samples in a file of their own</summary>
 
 A game can move the less important samples of its clips into a database, to load them later. Read it once for all the
-clips that share it. Without one or both of its parts, clips still play, less exactly.
+clips that share it. Without one or both of its tiers, clips still play, less exactly.
 
 ```rust
-use portamento::{Bulk, Database, Error, Transform, Transforms};
+use portamento::{Bulk, Database, Error, Transform, TransformPlayer, Transforms};
 
 fn first_pose(clip: &[u8], database: &[u8], samples: &[u8]) -> Result<Vec<Transform>, Error> {
     let database = Database::read(database, Bulk::Joined(samples))?;
     let clip = Transforms::read(clip, Some(&database))?;
     let mut pose = vec![Transform::default(); clip.tracks()];
-    clip.player().sample(0, &mut pose);
+    TransformPlayer::new().sample(&clip, 0, &mut pose);
     Ok(pose)
 }
 ```
@@ -105,7 +122,7 @@ fn first_pose(clip: &[u8], database: &[u8], samples: &[u8]) -> Result<Vec<Transf
 | Databases, whole or in part | ✓ | HoYoverse's |
 
 Portamento does not read clips of ACL 1 or ACL 2.2, and names the version it was given. It does not compress.
-[`acl-codec`](https://crates.io/crates/acl-codec) wraps the C++ library, which does both.
+[`acl-codec`](https://crates.io/crates/acl-codec) wraps the C++ library: it compresses, and decodes transforms of ACL 2.2.
 
 ## Performance
 
@@ -113,12 +130,12 @@ Nanoseconds for each bone of each pose, on one thread. Lower is better.
 
 | Work | Game | Portamento | Original, C++ with AVX2 |
 | :--- | :--- | ---: | ---: |
-| Play at 60 poses a second | Wuthering Waves | **1.8** | 12.8 |
-| | Zenless Zone Zero | **3.2** | 15.5 |
-| Jump to scattered times | Wuthering Waves | **6.7** | 14.6 |
-| | Zenless Zone Zero | **6.6** | 13.5 |
-| Open a clip and take one pose | Wuthering Waves | 24.2 | **21.6** |
-| | Zenless Zone Zero | 37.1 | **32.1** |
+| Play at 60 poses a second | Wuthering Waves | **1.8** | 12.1 |
+| | Zenless Zone Zero | **2.9** | 12.9 |
+| Jump to scattered times | Wuthering Waves | **5.5** | 12.4 |
+| | Zenless Zone Zero | **6.7** | 13.1 |
+| Open a clip and take one pose | Wuthering Waves | 19.8 | **18.1** |
+| | Zenless Zone Zero | 27.9 | **23.8** |
 
 Portamento is fastest when a clip plays, as it keeps the samples around the last pose. [Benchmarks](docs/BENCHMARKS.md)
 says how this was measured, and how to measure your own clips.

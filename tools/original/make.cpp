@@ -45,15 +45,18 @@ void check(const error_result& result) {
 part of(const compressed_tracks* tracks) { return { tracks, tracks->get_size() }; }
 
 // Bone 0 is at rest, bone 1 holds still elsewhere, and the rest move: one a long way, one hardly at all, one only at first.
-track_array_qvvf bones(uint32_t count, uint32_t samples, bool scaled, bool loops = false) {
+// A clip to add to another has scales around zero, and `exact` leaves a bone in seven no room for error.
+track_array_qvvf bones(uint32_t count, uint32_t samples, bool scaled, bool loops = false, bool added = false, bool exact = false) {
 	track_array_qvvf tracks(heap, count);
 	for (uint32_t bone = 0; bone < count; ++bone) {
 		track_desc_transformf desc;
 		desc.output_index = bone;
 		desc.parent_index = bone == 0 ? k_invalid_track_index : bone - 1;
+		if (exact && bone % 7 == 5) { desc.precision = 0.0F; desc.shell_distance = 1.0e5F; }
+		if (added) desc.default_value.scale = rtm::vector_zero();
 		track_qvvf track = track_qvvf::make_reserve(desc, heap, samples, 30.0F);
 		for (uint32_t n = 0; n < samples; ++n) {
-			const float turn = float(n) / float(samples - 1) * 6.2831853F, own = float(bone) * 0.7F;
+			const float turn = samples > 1 ? float(n) / float(samples - 1) * 6.2831853F : 1.0F, own = float(bone) * 0.7F;
 			const bool settled = bone == 4 && n > samples / 3 && !loops;
 			const float reach = bone == 0 ? 0.0F : bone == 3 ? 0.002F : settled ? 0.4F : 1.0F;
 			const float phase = bone == 1 || settled ? 1.0F : turn;
@@ -62,8 +65,9 @@ track_array_qvvf bones(uint32_t count, uint32_t samples, bool scaled, bool loops
 			const float far = bone == 2 ? 5000.0F : 3.0F;
 			const bool moves = bone % 3 != 1 || bone == 1;
 			const rtm::vector4f translation = moves ? rtm::vector_set(std::sin(phase) * far * reach, std::cos(phase * 2.0F + own) * reach, own * reach, 0.0F) : rtm::vector_zero();
-			const float size = scaled && bone % 4 == 2 ? 1.0F + std::sin(phase + own) * 0.3F : scaled && bone == 1 ? 1.5F : 1.0F;
-			track[n] = rtm::qvv_set(rotation, translation, rtm::vector_set(size, size * size, 1.0F, 0.0F));
+			const float one = added ? 0.0F : 1.0F;
+			const float size = scaled && bone % 4 == 2 ? one + std::sin(phase + own) * 0.3F : scaled && bone == 1 ? one + 0.5F : one;
+			track[n] = rtm::qvv_set(rotation, translation, rtm::vector_set(size, size * size, one, 0.0F));
 		}
 		tracks[bone] = std::move(track);
 	}
@@ -75,6 +79,22 @@ compressed_tracks* compress(const track_array_qvvf& tracks, const compression_se
 	compressed_tracks* result = nullptr;
 	check(compress_track_list(heap, tracks, settings, result, stats));
 	return result;
+}
+
+// Every bone rests where its skeleton has it, above its parent, and only the last one moves.
+track_array_qvvf standing() {
+	track_array_qvvf tracks(heap, 3);
+	for (uint32_t bone = 0; bone < 3; ++bone) {
+		track_desc_transformf desc;
+		desc.output_index = bone;
+		desc.parent_index = bone == 0 ? k_invalid_track_index : bone - 1;
+		desc.default_value.translation = rtm::vector_set(0.0F, 7.0F, 0.0F, 0.0F);
+		track_qvvf track = track_qvvf::make_reserve(desc, heap, 20, 30.0F);
+		for (uint32_t n = 0; n < 20; ++n)
+			track[n] = rtm::qvv_set(rtm::quat_identity(), rtm::vector_set(0.0F, 7.0F + (bone == 2 ? float(n) * 0.1F : 0.0F), 0.0F, 0.0F), rtm::vector_set(1.0F));
+		tracks[bone] = std::move(track);
+	}
+	return tracks;
 }
 
 template<class type>
@@ -104,6 +124,41 @@ struct bit_writer {
 void seal(std::vector<uint8_t>& buffer) {
 	set(buffer, 0, uint32_t(buffer.size()));
 	set(buffer, 4, hash32(buffer.data() + 8, buffer.size() - 8));
+}
+
+// ACL 2.1's own first version, 8, marks a whole float with 32 bits, where 10 has 31.
+void as_version_8(const char* name, const compressed_tracks& tracks) {
+	std::vector<uint8_t> clip(reinterpret_cast<const uint8_t*>(&tracks), reinterpret_cast<const uint8_t*>(&tracks) + tracks.get_size());
+	uint32_t fields[13];
+	std::memcpy(fields, clip.data() + 32, sizeof(fields));
+	set(clip, 12, uint16_t(8));
+	uint32_t marks = 0;
+	for (uint32_t segment = 0; segment < fields[0]; ++segment) {
+		uint32_t data;
+		std::memcpy(&data, clip.data() + 32 + fields[9] + segment * 16 + 12, 4);
+		for (uint32_t n = 0; n < fields[1]; ++n) {
+			uint8_t& bits = clip[32 + data + n];
+			if (bits == 31) { bits = 32; ++marks; }
+		}
+	}
+	if (marks == 0) { std::fprintf(stderr, "%s has no whole floats\n", name); std::exit(1); }
+	seal(clip);
+	put(name, { clip.data(), uint32_t(clip.size()) }, {});
+}
+
+// ACL 2.0 numbers the bits of a float otherwise: one stands for 3 bits, 17 for 19, and 18 for a whole float.
+void as_version_7(const char* name, const compressed_tracks& tracks) {
+	std::vector<uint8_t> clip(reinterpret_cast<const uint8_t*>(&tracks), reinterpret_cast<const uint8_t*>(&tracks) + tracks.get_size());
+	uint32_t rates;
+	std::memcpy(&rates, clip.data() + 32 + 4, 4);
+	set(clip, 12, uint16_t(7));
+	for (uint32_t n = 0; n < tracks.get_num_tracks(); ++n) {
+		uint8_t& rate = clip[32 + rates + n];
+		if (rate != 0 && rate != 24 && (rate < 3 || rate > 19)) { std::fprintf(stderr, "ACL 2.0 has no %u bits\n", rate); std::exit(1); }
+		rate = rate == 0 ? 0 : rate == 24 ? 18 : uint8_t(rate - 2);
+	}
+	seal(clip);
+	put(name, {}, { clip.data(), uint32_t(clip.size()) });
 }
 
 // Nothing public writes HoYoverse's layout of floats with a database, so this turns the usual one into it: segments of 16
@@ -241,7 +296,8 @@ compressed_tracks* floats(const char* name, uint32_t samples, value_fn value) {
 }
 }
 
-int main(int, char** args) {
+int main(int count, char** args) {
+	if (count != 2) { std::fprintf(stderr, "usage: make <pack>\n"); return 1; }
 	qvvf_transform_error_metric metric;
 	compression_settings packed = get_default_compression_settings();
 	packed.error_metric = &metric;
@@ -251,11 +307,29 @@ int main(int, char** args) {
 	put("one segment", of(compress(bones(9, 12, false), packed)), {});
 	put("several segments", of(compress(bones(21, 97, false), packed)), {});
 	put("scaled", of(compress(bones(35, 70, true), packed)), {});
-	put("one sample", of(compress(bones(5, 2, true), packed)), {});
+	put("one sample", of(compress(bones(5, 1, true), packed)), {});
+	put("two samples", of(compress(bones(5, 2, true), packed)), {});
+	const compressed_tracks* exact = compress(bones(13, 40, true, false, false, true), packed);
+	put("whole floats among packed", of(exact), {});
+	as_version_8("whole floats among packed, marked by 32", *exact);
+	put("standing", of(compress(standing(), packed)), {});
 
 	compression_settings loops = packed;
 	loops.optimize_loops = true;
 	put("wraps", of(compress(bones(6, 45, true, true), loops)), {});
+
+	loops.keyframe_stripping.proportion = 0.5F;
+	put("wraps, samples left out", of(compress(bones(6, 45, true, true), loops)), {});
+
+	additive_qvvf_transform_error_metric<additive_clip_format8::additive1> added_metric;
+	compression_settings added = packed;
+	added.error_metric = &added_metric;
+	{
+		output_stats stats;
+		compressed_tracks* result = nullptr;
+		check(compress_track_list(heap, bones(9, 40, false, false, true), added, bones(9, 40, false), additive_clip_format8::additive1, result, stats));
+		put("added to another", of(result), {});
+	}
 
 	compression_settings whole = packed;
 	whole.rotation_format = rotation_format8::quatf_full;
@@ -274,6 +348,10 @@ int main(int, char** args) {
 	split.enable_database_support = true;
 	const compressed_tracks* sources[] = { compress(bones(9, 80, true), split), compress(bones(13, 50, false), split) };
 	compression_database_settings tiers;
+	compressed_tracks* halves[2] = {};
+	compressed_database* one_tier = nullptr;
+	check(build_database(heap, tiers, sources, 2, halves, one_tier));
+	put("split, one tier", of(halves[0]), {}, { one_tier, one_tier->get_size() });
 	tiers.medium_importance_tier_proportion = 0.3F;
 	tiers.low_importance_tier_proportion = 0.3F;
 	compressed_tracks* results[2] = {};
@@ -291,12 +369,14 @@ int main(int, char** args) {
 
 	const compressed_tracks* curves = floats<track_float1f, track_desc_scalarf>("one float", 40, [](float a, float, float, float) { return a; });
 	hoyoverse("one float, split by HoYoverse", *curves);
+	as_version_7("one float, by ACL 2.0", *curves);
 	floats<track_float2f, track_desc_scalarf>("two floats", 9, [](float a, float b, float, float) { return rtm::float2f{ a, b }; });
 	floats<track_float3f, track_desc_scalarf>("three floats", 40, [](float a, float b, float c, float) { return rtm::float3f{ a, b, c }; });
 	floats<track_float4f, track_desc_scalarf>("four floats", 40, [](float a, float b, float c, float d) { return rtm::float4f{ a, b, c, d }; });
 	floats<track_vector4f, track_desc_scalarf>("vectors", 12, [](float a, float b, float c, float d) { return rtm::vector_set(a, b, c, d); });
 
 	std::FILE* file = std::fopen(args[1], "wb");
+	if (file == nullptr) { std::fprintf(stderr, "%s cannot be written\n", args[1]); return 1; }
 	std::fwrite(pack.data(), 1, pack.size(), file);
 	std::fclose(file);
 	std::printf("%u clips, %zu bytes\n", pack[4], pack.size());

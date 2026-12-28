@@ -4,14 +4,15 @@
 //! Tracks of one to four floats: curves, colours, whatever a game animates beside its bones.
 
 use crate::bits;
-use crate::bytes::{floats, Bytes};
-use crate::lanes::{Baseline, Eight, Lanes, WIDTH};
+use crate::bytes::{words, Bytes, WORD};
+use crate::kept::Kept;
+use crate::lanes::{best, Baseline, Eight, Lanes, Processor, Work, WIDTH};
 use crate::packed::{Pack, Range};
-use crate::timeline::{Key, Layout, Recent, Span, Timeline};
+use crate::timeline::{Key, Layout, Span, Timeline};
 use crate::{Database, Error, Header, Kind};
 
 /// A clip of float tracks, read and checked, whose samples are still packed.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Floats<'a> {
     header: Header,
     /// The floats of each track.
@@ -27,8 +28,11 @@ pub struct Floats<'a> {
     timeline: Option<Timeline<'a>>,
 }
 
+/// How many tracks a word says the kind of in HoYoverse's layout, in two bits each, the first in the highest.
+const KINDS: usize = 16;
+
 /// Where the number of bits of each moving float is.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Formats {
     /// The same in every sample.
     Fixed(Vec<u8>),
@@ -49,15 +53,15 @@ impl<'a> Floats<'a> {
     /// Read a buffer of float tracks, and `database` if part of them was split into one.
     pub fn read(bytes: &'a [u8], database: Option<&Database<'a>>) -> Result<Self, Error> {
         let header = Header::read(bytes)?;
-        let Kind::Floats(width) = header.kind else { return Err(Error::Kind(Header::TRANSFORM)) };
-        let bytes = Bytes(bytes).slice(0, header.size)?;
+        let Kind::Floats(width) = header.kind else { return Err(Error::OtherKind(header.kind)) };
+        let source = Bytes(Bytes(bytes).slice(0, header.size)?).from(Header::END)?;
         let width = usize::from(width);
         if header.tracks == 0 || header.samples == 0 {
-            Bytes(bytes).slice(0, header.tracks)?;
+            // What says how each is packed is there all the same, which bounds what a false number of tracks can take.
+            source.slice(0, header.tracks.div_ceil(KINDS) * WORD)?;
             let (still, formats) = (vec![0.0; header.tracks * width], Formats::Fixed(Vec::new()));
             return Ok(Self { header, width, still, moving: Vec::new(), ranges: Vec::new(), formats, timeline: None });
         }
-        let source = Bytes(bytes).from(Header::END)?;
         let parts = if header.has_database() { split(&header, source, database)? } else { whole(&header, source, width)? };
         let Parts { still, moving, ranges, formats, timeline } = parts;
         Ok(Self { header, width, still, moving, ranges, formats, timeline: Some(timeline) })
@@ -68,28 +72,29 @@ impl<'a> Floats<'a> {
         &self.header
     }
 
+    /// How many tracks a pose has.
+    pub fn tracks(&self) -> usize {
+        self.header.tracks
+    }
+
     /// The floats of each track, one to four.
     pub fn width(&self) -> usize {
         self.width
     }
 
-    /// How many floats a pose has: those of the first track, then those of the next.
-    pub fn values(&self) -> usize {
+    /// How many floats a pose has in all: those of the first track, then those of the next.
+    pub fn pose_len(&self) -> usize {
         self.still.len()
     }
 
-    /// Something to decode poses with. It remembers the samples it decoded last, so keep one for as long as the clip
-    /// plays.
-    pub fn player(&self) -> Player<'_, 'a> {
-        let eights = self.ranges.len();
-        Player { clip: self, packs: vec![Pack::default(); eights], segment: None, recent: Recent::new(eights) }
-    }
-
     /// How the moving floats are packed in one segment.
-    fn packs(&self, timeline: &Timeline, segment: usize, out: &mut [Pack<1>]) {
+    fn packs(&self, timeline: &Timeline, segment: u32, out: &mut [Pack<1>]) {
         let (named, rates) = match &self.formats {
             Formats::Fixed(bits) => (bits.as_slice(), None),
-            Formats::BySegment => (&timeline.bytes[timeline.segments[segment].data..], Some(self.header.version.rates())),
+            Formats::BySegment => {
+                let (bytes, at) = timeline.data(segment);
+                (&bytes[at..], Some(self.header.version.rates()))
+            }
         };
         let mut at = 0;
         for (out, named) in out.iter_mut().zip(named[..self.moving.len()].chunks(WIDTH)) {
@@ -109,14 +114,15 @@ fn whole<'a>(header: &Header, source: Bytes<'a>, width: usize) -> Result<Parts<'
     let mut still = vec![0.0; header.tracks * width];
     let values = still.len();
     let (mut moving, mut fixed, mut limits) = (Vec::with_capacity(values), Vec::with_capacity(values), Vec::with_capacity(values));
-    let mut constants = Values(source.from(constants as usize)?.0);
-    let mut ranges = Values(source.from(ranges as usize)?.0);
+    let (mut constants, mut ranges) = (source.from(constants as usize)?, source.from(ranges as usize)?);
+    let mut sample_bits = 0u64;
     for (track, named) in named.iter().enumerate() {
         let bits = rates.get(usize::from(*named)).copied();
         let bits = bits.ok_or(Error::Inconsistent("a track is packed with an impossible number of bits"))?;
         let of_track = track * width..(track + 1) * width;
+        sample_bits += u64::from(bits) * width as u64;
         if bits == 0 {
-            still[of_track].iter_mut().zip(constants.take(width)?).for_each(|(to, value)| *to = value);
+            still[of_track].iter_mut().zip(take(&mut constants, width)?).for_each(|(to, value)| *to = value);
             continue;
         }
         moving.extend(of_track.map(|n| n as u32));
@@ -124,9 +130,12 @@ fn whole<'a>(header: &Header, source: Bytes<'a>, width: usize) -> Result<Parts<'
         if u32::from(bits) == bits::WHOLE {
             limits.resize(moving.len(), [0.0, 1.0]);
         } else {
-            let (least, extents) = (ranges.take(width)?, ranges.take(width)?);
+            let (least, extents) = (take(&mut ranges, width)?, take(&mut ranges, width)?);
             limits.extend(least.zip(extents).map(|(min, extent)| [min, extent]));
         }
+    }
+    if sample_bits != u64::from(pose_bits) {
+        return Err(Error::Inconsistent("a sample is not as long as its tracks"));
     }
     let timeline = Timeline::plain(header, source.0, samples as usize, pose_bits)?;
     Ok(Parts { still, moving, ranges: by_eights(&limits), formats: Formats::Fixed(fixed), timeline })
@@ -135,27 +144,23 @@ fn whole<'a>(header: &Header, source: Bytes<'a>, width: usize) -> Result<Parts<'
 /// HoYoverse's layout for tracks with a database: segments as transform tracks have, and two bits a track to say whether
 /// it moves.
 fn split<'a>(header: &Header, source: Bytes<'a>, database: Option<&Database<'a>>) -> Result<Parts<'a>, Error> {
-    const SIZE: usize = 28;
+    const SIZE: usize = 7 * WORD;
     if header.kind != Kind::Floats(1) {
         return Err(Error::Inconsistent("only tracks of one float can have a database"));
     }
     let [formats, segments, headers, kinds, database_row, constants, ranges] = source.u32s(0)?.map(|n| n as usize);
-    let kinds = source.slice(kinds, header.tracks.div_ceil(16) * 4)?;
-    let kinds = kinds.chunks_exact(4).flat_map(|word| {
-        let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-        (0..16).map(move |n| word >> (30 - 2 * n) & 3)
-    });
+    let kinds = words(source.slice(kinds, header.tracks.div_ceil(KINDS) * WORD)?);
+    let kinds = kinds.flat_map(|word| (1..=KINDS).map(move |n| word >> (u32::BITS as usize - 2 * n) & 0b11));
     let mut still = vec![0.0; header.tracks];
     let (mut moving, mut limits) = (Vec::with_capacity(header.tracks), Vec::with_capacity(header.tracks));
-    let mut constants = Values(source.from(constants)?.0);
-    let mut ranges = Values(source.from(ranges)?.0);
+    let (mut constants, mut ranges) = (source.from(constants)?, source.from(ranges)?);
     for (track, (to, kind)) in still.iter_mut().zip(kinds).enumerate() {
         match kind {
             0 => {}
-            1 => constants.take(1)?.for_each(|value| *to = value),
+            1 => take(&mut constants, 1)?.for_each(|value| *to = value),
             _ => {
                 moving.push(track as u32);
-                let mut range = ranges.take(2)?;
+                let mut range = take(&mut ranges, 2)?;
                 limits.push(std::array::from_fn(|_| range.next().unwrap_or_default()));
             }
         }
@@ -163,7 +168,7 @@ fn split<'a>(header: &Header, source: Bytes<'a>, database: Option<&Database<'a>>
     if formats < moving.len() {
         return Err(Error::Inconsistent("a segment has fewer formats than there are moving tracks"));
     }
-    let samples_at = |data: usize| data.saturating_add(formats).next_multiple_of(4);
+    let samples_at = |data: usize| (data + formats).next_multiple_of(WORD);
     let layout = Layout { segments, firsts: SIZE, headers, database: database_row, samples_at };
     let timeline = Timeline::read(header, source.0, &layout, database)?;
     Ok(Parts { still, moving, ranges: by_eights(&limits), formats: Formats::BySegment, timeline })
@@ -181,67 +186,98 @@ fn by_eights(limits: &[[f32; 2]]) -> Vec<Range<1>> {
     limits.chunks(WIDTH).map(eight).collect()
 }
 
-/// Floats taken from the front.
-struct Values<'a>(&'a [u8]);
+/// Take floats from the front.
+fn take<'a>(bytes: &mut Bytes<'a>, count: usize) -> Result<impl Iterator<Item = f32> + 'a, Error> {
+    Ok(words(bytes.take(count * WORD)?).map(f32::from_bits))
+}
 
-impl<'a> Values<'a> {
-    fn take(&mut self, count: usize) -> Result<impl Iterator<Item = f32> + 'a, Error> {
-        let (taken, rest) = self.0.split_at_checked(count * 4).ok_or(Error::Truncated)?;
-        self.0 = rest;
-        Ok(floats(taken))
+/// Decodes poses of [`Floats`], as [`TransformPlayer`](crate::TransformPlayer) does those of transforms.
+#[derive(Clone, Debug, Default)]
+pub struct FloatPlayer(Kept<1, Eight>);
+
+impl FloatPlayer {
+    /// A player that has decoded nothing yet.
+    pub fn new() -> Self {
+        Self::default()
     }
-}
 
-/// Decodes the values of one clip.
-#[derive(Debug)]
-pub struct Player<'c, 'a> {
-    clip: &'c Floats<'a>,
-    /// How the floats are packed in the segment decoded last.
-    packs: Vec<Pack<1>>,
-    segment: Option<u32>,
-    recent: Recent<Eight>,
-}
-
-impl Player<'_, '_> {
-    /// The values at a time in seconds, blended from the samples around it. A time outside the clip gives the nearest
-    /// one inside.
+    /// The values of `clip` at a time in seconds, blended from the samples around it. A time outside the clip gives the
+    /// nearest one inside.
     ///
     /// # Panics
     ///
-    /// If `out` does not hold as many floats as [`Floats::values`] says.
-    pub fn pose(&mut self, time: f32, out: &mut [f32]) {
-        self.place(|timeline| timeline.at(time), out);
+    /// If `out` does not hold as many floats as [`Floats::pose_len`] says.
+    #[track_caller]
+    pub fn pose(&mut self, clip: &Floats, time: f32, out: &mut [f32]) {
+        self.place(clip, |timeline| timeline.at(time), out);
     }
 
-    /// The values of one sample. One past the last gives the last.
+    /// The values of `clip` at one of its samples. A sample that was left out of the clip is blended from its neighbours, and
+    /// a number past the last sample gives the last.
     ///
     /// # Panics
     ///
-    /// If `out` does not hold as many floats as [`Floats::values`] says.
-    pub fn sample(&mut self, sample: usize, out: &mut [f32]) {
-        self.place(|timeline| timeline.sample(sample), out);
+    /// If `out` does not hold as many floats as [`Floats::pose_len`] says.
+    #[track_caller]
+    pub fn sample(&mut self, clip: &Floats, sample: usize, out: &mut [f32]) {
+        self.place(clip, |timeline| timeline.sample(sample), out);
     }
 
-    fn place(&mut self, when: impl Fn(&Timeline) -> Span, out: &mut [f32]) {
-        let Self { clip, packs, segment, recent } = self;
+    #[track_caller]
+    fn place(&mut self, clip: &Floats, when: impl Fn(&Timeline) -> Span, out: &mut [f32]) {
+        assert!(out.len() == clip.pose_len(), "a slice of {} floats for a clip of {}", out.len(), clip.pose_len());
         out.copy_from_slice(&clip.still);
         let Some(timeline) = &clip.timeline else { return };
         let span = when(timeline);
-        let [first, second] = recent.load(&span, |key: Key, values| {
-            if *segment != Some(key.segment) {
-                clip.packs(timeline, key.segment as usize, packs);
-                *segment = Some(key.segment);
-            }
+        let prepare = |segment, packs: &mut [_]| clip.packs(timeline, segment, packs);
+        let decode = |packs: &[_], key: Key, out: &mut [_]| {
             let (stream, from) = timeline.stream(key);
-            for ((pack, range), value) in packs.iter().zip(&clip.ranges).zip(values) {
-                *value = pack.unpack::<Baseline>(range, stream, from)[0].0;
-                pack.place_raw(stream, from, std::slice::from_mut(value));
-            }
-        });
-        let alpha = Lanes::<Baseline>::splat(span.alpha);
-        for (places, (first, second)) in clip.moving.chunks(WIDTH).zip(first.iter().zip(second)) {
-            let values = if span.alpha == 0.0 { (Lanes::<Baseline>::of(*first) + Lanes::splat(0.0)).0 } else { Lanes::of(*first).lerp(Lanes::of(*second), alpha).0 };
-            for (place, value) in places.iter().zip(values.0) {
+            best(Decode { ranges: &clip.ranges, packs, stream, from, out });
+        };
+        let [first, second] = self.0.load(timeline, clip.ranges.len(), &span, prepare, decode);
+        best(Blend { moving: &clip.moving, first, second, alpha: span.alpha, out });
+    }
+}
+
+/// Decode every moving float of one sample.
+struct Decode<'a> {
+    ranges: &'a [Range<1>],
+    packs: &'a [Pack<1>],
+    stream: &'a [u8],
+    from: usize,
+    out: &'a mut [Eight],
+}
+
+impl Work for Decode<'_> {
+    #[inline(always)]
+    fn run<P: Processor>(self) {
+        let Self { ranges, packs, stream, from, out } = self;
+        for ((pack, range), value) in packs.iter().zip(ranges).zip(out) {
+            *value = pack.unpack::<P>(range, stream, from)[0].0;
+            pack.place_raw(stream, from, std::slice::from_mut(value));
+        }
+    }
+}
+
+/// Place every moving float between two samples.
+struct Blend<'a> {
+    moving: &'a [u32],
+    first: &'a [Eight],
+    second: &'a [Eight],
+    alpha: f32,
+    out: &'a mut [f32],
+}
+
+impl Work for Blend<'_> {
+    #[inline(always)]
+    fn run<P: Processor>(self) {
+        let Self { moving, first, second, alpha, out } = self;
+        let still = alpha == 0.0;
+        let alpha = Lanes::<P>::splat(alpha);
+        for (places, (first, second)) in moving.chunks(WIDTH).zip(first.iter().zip(second)) {
+            let first = Lanes::of(*first);
+            let values = if still { first.unblended() } else { first.lerp(Lanes::of(*second), alpha) };
+            for (place, value) in places.iter().zip(values.0 .0) {
                 out[*place as usize] = value;
             }
         }

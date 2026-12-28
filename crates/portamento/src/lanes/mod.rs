@@ -14,7 +14,7 @@ mod sse2;
 mod tests;
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) use avx2::Avx2;
+use avx2::Avx2;
 #[cfg(not(target_arch = "x86_64"))]
 pub(crate) use portable::Portable as Baseline;
 #[cfg(target_arch = "x86_64")]
@@ -153,6 +153,12 @@ impl<P: Processor> Lanes<P> {
     #[inline(always)]
     pub fn or_where(self, mask: Self, other: Self) -> Self {
         Self::of(P::xor(P::and_not(self.0, mask.0), P::and(other.0, mask.0)))
+    }
+
+    /// What [`lerp`](Self::lerp) gives at 0, which leaves no zero negative.
+    #[inline(always)]
+    pub fn unblended(self) -> Self {
+        self + Self::splat(0.0)
     }
 
     /// `self` at 0 and `other` at 1.

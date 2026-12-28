@@ -6,11 +6,7 @@
 //! The loops here are written out: at this width `array::map` is called rather than inlined.
 
 use crate::bits;
-use crate::bytes::row;
 use crate::lanes::{Eight, Lanes, Processor, WIDTH};
-
-/// The `x`, `y`, `z` and `w` of eight vectors.
-pub(crate) type Vectors = [Eight; 4];
 
 /// The ranges eight tracks' components were reduced to.
 #[derive(Clone, Copy, Debug)]
@@ -36,29 +32,6 @@ pub(crate) struct Pack<const C: usize> {
 impl<const C: usize> Default for Range<C> {
     fn default() -> Self {
         Self { min: [Eight::default(); C], extent: [Eight([1.0; WIDTH]); C] }
-    }
-}
-
-impl Range<3> {
-    /// Up to eight tracks of `x`, `y` and `z` least values, then extents. They are stored one component of up to four
-    /// tracks at a time, or one track at a time.
-    pub fn read(bytes: &[u8], by_component: bool) -> Self {
-        let mut range = Self::default();
-        if by_component {
-            for (half, four) in bytes.chunks(4 * 24).enumerate() {
-                let rows = range.min.iter_mut().chain(&mut range.extent).zip(four.chunks_exact(four.len() / 6));
-                rows.for_each(|(eight, bytes)| eight.0[half * 4..][..4].copy_from_slice(&row(bytes)));
-            }
-        } else {
-            for (n, track) in bytes.chunks_exact(24).enumerate() {
-                let ([x, y, z, to_x], [to_y, to_z, ..]) = (row(track), row(&track[16..]));
-                for (c, (min, extent)) in [(x, to_x), (y, to_y), (z, to_z)].into_iter().enumerate() {
-                    range.min[c].0[n] = min;
-                    range.extent[c].0[n] = extent;
-                }
-            }
-        }
-        range
     }
 }
 
@@ -121,35 +94,4 @@ impl Pack<1> {
     pub fn unpack<P: Processor>(&self, clip: &Range<1>, stream: &[u8], from: usize) -> [Lanes<P>; 1] {
         self.restore([P::one(stream, self.first(from), self.bits)], clip)
     }
-}
-
-/// The missing component of unit rotations stored by the other three, which were chosen to leave it positive.
-#[inline(always)]
-pub(crate) fn with_w<P: Processor>([x, y, z]: [Lanes<P>; 3]) -> Vectors {
-    let squared = Lanes::splat(1.0) - x * x - y * y - z * z;
-    // Rounding can take it below zero.
-    [x.0, y.0, z.0, squared.abs().sqrt().0]
-}
-
-#[inline(always)]
-pub(crate) fn dot<P: Processor>(a: [Lanes<P>; 4], b: [Lanes<P>; 4]) -> Lanes<P> {
-    a[3] * b[3] + (a[2] * b[2] + (a[1] * b[1] + a[0] * b[0]))
-}
-
-#[inline(always)]
-pub(crate) fn normalized<P: Processor>(vectors: [Lanes<P>; 4]) -> [Lanes<P>; 4] {
-    let inverse = Lanes::splat(1.0) / dot(vectors, vectors).sqrt();
-    let [x, y, z, w] = vectors;
-    [x * inverse, y * inverse, z * inverse, w * inverse]
-}
-
-/// Vectors in a processor's hands, and back in memory.
-#[inline(always)]
-pub(crate) fn held<P: Processor>([x, y, z, w]: Vectors) -> [Lanes<P>; 4] {
-    [Lanes::of(x), Lanes::of(y), Lanes::of(z), Lanes::of(w)]
-}
-
-#[inline(always)]
-pub(crate) fn stored<P: Processor>([x, y, z, w]: [Lanes<P>; 4]) -> Vectors {
-    [x.0, y.0, z.0, w.0]
 }

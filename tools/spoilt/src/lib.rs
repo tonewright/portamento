@@ -4,7 +4,7 @@
 //! Runs every reader of Portamento over arbitrary bytes, with one function for each. A reader may refuse its input, but must
 //! not panic, hang, or give another pose the second time.
 
-use portamento::{Bulk, Database, Floats, Header, Transform, Transforms};
+use portamento::{Bulk, Database, FloatPlayer, Floats, Header, Transform, TransformPlayer, Transforms};
 
 /// A reader over arbitrary bytes, which returns whether it accepted them.
 pub type Reader = fn(&[u8]) -> bool;
@@ -14,6 +14,7 @@ pub const READERS: [(&str, Reader); 2] = [("clip", clip), ("split", split)];
 
 /// The bytes as one buffer of tracks.
 pub fn clip(bytes: &[u8]) -> bool {
+    Header::verify(bytes);
     both(bytes, None)
 }
 
@@ -24,8 +25,8 @@ pub fn split(bytes: &[u8]) -> bool {
     let (tracks, rest) = rest.split_at(first % (rest.len() + 1));
     let (database, bulk) = rest.split_at(second % (rest.len() + 1));
     Database::verify(database);
-    let (medium, low) = bulk.split_at(bulk.len() / 2);
-    let kinds = [Bulk::Inline, Bulk::Joined(bulk), Bulk::Apart([Some(medium), None]), Bulk::Apart([None, Some(low)])];
+    let (medium, lowest) = bulk.split_at(bulk.len() / 2);
+    let kinds = [Bulk::Inline, Bulk::Joined(bulk), Bulk::Apart { medium: Some(medium), lowest: None }, Bulk::Apart { medium: None, lowest: Some(lowest) }];
     kinds.map(|bulk| Database::read(database, bulk).is_ok_and(|database| both(tracks, Some(&database)))).contains(&true)
 }
 
@@ -44,29 +45,30 @@ pub fn seeds(reader: &str) -> Vec<Vec<u8>> {
 }
 
 fn both(bytes: &[u8], database: Option<&Database>) -> bool {
-    let transforms = Transforms::read(bytes, database).map(|clip| {
+    let transforms = Transforms::read(bytes, database).map(|mut clip| {
         let mut out = vec![Transform::default(); clip.tracks()];
-        let mut decode = |player: &mut portamento::transforms::Player, when| {
+        clip.rest_at(&out);
+        let mut decode = |player: &mut TransformPlayer, when| {
             match when {
-                When::Time(time) => player.pose(time, &mut out),
-                When::Sample(sample) => player.sample(sample, &mut out),
+                When::Time(time) => player.pose(&clip, time, &mut out),
+                When::Sample(sample) => player.sample(&clip, sample, &mut out),
             }
-            out.iter().flat_map(|t| t.rotation.into_iter().chain(t.translation).chain(t.scale)).map(f32::to_bits).collect()
+            out.iter().flat_map(|transform| <[f32; 10]>::from(*transform)).map(f32::to_bits).collect()
         };
-        let mut player = clip.player();
-        hold(clip.header(), |when| [decode(&mut player, when), decode(&mut clip.player(), when)]);
+        let mut player = TransformPlayer::new();
+        hold(clip.header(), |when| [decode(&mut player, when), decode(&mut TransformPlayer::new(), when)]);
     });
     let floats = Floats::read(bytes, database).map(|clip| {
-        let mut out = vec![0.0; clip.values()];
-        let mut decode = |player: &mut portamento::floats::Player, when| {
+        let mut out = vec![0.0; clip.pose_len()];
+        let mut decode = |player: &mut FloatPlayer, when| {
             match when {
-                When::Time(time) => player.pose(time, &mut out),
-                When::Sample(sample) => player.sample(sample, &mut out),
+                When::Time(time) => player.pose(&clip, time, &mut out),
+                When::Sample(sample) => player.sample(&clip, sample, &mut out),
             }
             out.iter().map(|value| value.to_bits()).collect()
         };
-        let mut player = clip.player();
-        hold(clip.header(), |when| [decode(&mut player, when), decode(&mut clip.player(), when)]);
+        let mut player = FloatPlayer::new();
+        hold(clip.header(), |when| [decode(&mut player, when), decode(&mut FloatPlayer::new(), when)]);
     });
     transforms.is_ok() || floats.is_ok()
 }
