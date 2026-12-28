@@ -19,6 +19,7 @@ fn window(stream: &[u8], bit: usize) -> u64 {
 
 /// The stream's bytes from `byte` on, with zeros past its end.
 #[cold]
+#[inline(never)]
 pub(crate) fn tail<const N: usize>(stream: &[u8], byte: usize) -> [u8; N] {
     let mut bytes = [0; N];
     let rest = stream.get(byte..).unwrap_or_default();

@@ -5,11 +5,11 @@ mod sections;
 
 pub use player::Player;
 
-use crate::bytes::Bytes;
-use crate::packed::{row_of, with_w, Range};
+use crate::bytes::{floats, Bytes};
+use crate::lanes::{Baseline, Eight, Lanes, Processor, WIDTH};
+use crate::packed::{with_w, Range};
 use crate::timeline::{Layout, Timeline};
 use crate::{Database, Error, Header, Kind};
-use crate::lanes::Lanes;
 use sections::{Rotations, Sections};
 
 /// A bone's place against its parent.
@@ -39,7 +39,7 @@ pub struct Transforms<'a> {
     /// Which track each moving rotation, translation and scale belongs to, in that order.
     moving: Vec<u32>,
     sections: Sections,
-    /// The range over the whole clip of each four moving tracks.
+    /// The range over the whole clip of each eight moving tracks.
     ranges: Vec<Range<3>>,
     /// None where there is nothing to decode.
     timeline: Option<Timeline<'a>>,
@@ -180,18 +180,22 @@ impl Constants<'_> {
         }
         let whole = self.rotations == Rotations::Whole;
         let values = self.take(tracks.len() * if whole { 16 } else { 12 })?;
-        for (tracks, values) in tracks.chunks(4).zip(values.chunks(if whole { 64 } else { 48 })) {
-            // Whole ones are stored one after another, and the rest one component of up to four at a time.
-            let mut four = [Lanes::default(); 4];
-            let row = if whole { 16 } else { tracks.len() * 4 };
-            four.iter_mut().zip(values.chunks_exact(row)).for_each(|(lanes, row)| *lanes = row_of(row));
-            if whole {
-                four = Lanes::transposed(four).map(Lanes);
+        if whole {
+            for (track, value) in tracks.iter().zip(values.chunks_exact(16)) {
+                out[*track as usize].rotation.iter_mut().zip(floats(value)).for_each(|(to, value)| *to = value);
             }
-            if !whole {
-                four = with_w([four[0], four[1], four[2]]);
+            return Ok(());
+        }
+        for (tracks, values) in tracks.chunks(WIDTH).zip(values.chunks(WIDTH * 12)) {
+            // One component of up to four tracks at a time.
+            let mut components = [Eight::default(); 3];
+            for (half, four) in values.chunks(4 * 12).enumerate() {
+                for (eight, row) in components.iter_mut().zip(four.chunks_exact(four.len() / 3)) {
+                    eight.0[half * 4..].iter_mut().zip(floats(row)).for_each(|(lane, value)| *lane = value);
+                }
             }
-            for (track, rotation) in tracks.iter().zip(Lanes::transposed(four)) {
+            let rotations = Baseline::transposed(with_w(components.map(Lanes::<Baseline>::of)));
+            for (track, rotation) in tracks.iter().zip(rotations) {
                 out[*track as usize].rotation = rotation;
             }
         }

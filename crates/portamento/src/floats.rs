@@ -2,7 +2,7 @@
 
 use crate::bits;
 use crate::bytes::{floats, Bytes};
-use crate::lanes::Lanes;
+use crate::lanes::{Baseline, Eight, Lanes, WIDTH};
 use crate::packed::{Pack, Range};
 use crate::timeline::{Key, Layout, Recent, Span, Timeline};
 use crate::{Database, Error, Header, Kind, Version};
@@ -17,7 +17,7 @@ pub struct Floats<'a> {
     still: Vec<f32>,
     /// Which float of a pose each moving one is.
     moving: Vec<u32>,
-    /// The range of each four moving floats.
+    /// The range of each eight moving floats.
     ranges: Vec<Range<1>>,
     formats: Formats,
     /// None where there is nothing to decode.
@@ -78,8 +78,8 @@ impl<'a> Floats<'a> {
     /// Something to decode poses with. It remembers the samples it decoded last, so keep one for as long as the clip
     /// plays.
     pub fn player(&self) -> Player<'_, 'a> {
-        let fours = self.ranges.len();
-        Player { clip: self, packs: vec![Pack::default(); fours], segment: None, recent: Recent::new(fours) }
+        let eights = self.ranges.len();
+        Player { clip: self, packs: vec![Pack::default(); eights], segment: None, recent: Recent::new(eights) }
     }
 
     /// How the moving floats are packed in one segment.
@@ -89,11 +89,11 @@ impl<'a> Floats<'a> {
             Formats::BySegment => (&timeline.bytes[timeline.segments[segment].data..], Some(self.header.version.rates())),
         };
         let mut at = 0;
-        for (out, named) in out.iter_mut().zip(named[..self.moving.len()].chunks(4)) {
+        for (out, named) in out.iter_mut().zip(named[..self.moving.len()].chunks(WIDTH)) {
             let bits = std::array::from_fn(|n| {
                 named.get(n).map_or(0, |named| rates.map_or(*named, |rates| rates[usize::from(*named)]))
             });
-            at = out.set(at, bits, bits::WHOLE as u8);
+            at = out.set::<Baseline>(at, bits, bits::WHOLE as u8);
         }
     }
 }
@@ -124,7 +124,7 @@ fn whole<'a>(header: &Header, source: Bytes<'a>, width: usize) -> Result<Parts<'
         }
     }
     let timeline = Timeline::plain(header, source.0, samples as usize, pose_bits)?;
-    Ok(Parts { still, moving, ranges: by_fours(&limits), formats: Formats::Fixed(fixed), timeline })
+    Ok(Parts { still, moving, ranges: by_eights(&limits), formats: Formats::Fixed(fixed), timeline })
 }
 
 /// HoYoverse's layout for tracks with a database: segments as transform tracks have, and two bits a track to say whether
@@ -167,13 +167,13 @@ fn split<'a>(header: &Header, source: Bytes<'a>, database: Option<&Database<'a>>
             return Err(IMPOSSIBLE);
         }
     }
-    Ok(Parts { still, moving, ranges: by_fours(&limits), formats: Formats::BySegment, timeline })
+    Ok(Parts { still, moving, ranges: by_eights(&limits), formats: Formats::BySegment, timeline })
 }
 
 const IMPOSSIBLE: Error = Error::Inconsistent("a track is packed with an impossible number of bits");
 
-fn by_fours(limits: &[[f32; 2]]) -> Vec<Range<1>> {
-    let four = |limits: &[[f32; 2]]| {
+fn by_eights(limits: &[[f32; 2]]) -> Vec<Range<1>> {
+    let eight = |limits: &[[f32; 2]]| {
         let mut range = Range::default();
         for (n, [min, extent]) in limits.iter().enumerate() {
             range.min[0].0[n] = *min;
@@ -181,7 +181,7 @@ fn by_fours(limits: &[[f32; 2]]) -> Vec<Range<1>> {
         }
         range
     };
-    limits.chunks(4).map(four).collect()
+    limits.chunks(WIDTH).map(eight).collect()
 }
 
 /// Floats taken from the front.
@@ -202,7 +202,7 @@ pub struct Player<'c, 'a> {
     /// How the floats are packed in the segment decoded last.
     packs: Vec<Pack<1>>,
     segment: Option<u32>,
-    recent: Recent<Lanes>,
+    recent: Recent<Eight>,
 }
 
 impl Player<'_, '_> {
@@ -237,13 +237,13 @@ impl Player<'_, '_> {
             }
             let (stream, from) = timeline.stream(key);
             for ((pack, range), value) in packs.iter().zip(&clip.ranges).zip(values) {
-                [*value] = pack.unpack(range, stream, from);
+                *value = pack.unpack::<Baseline>(range, stream, from)[0].0;
                 pack.place_raw(stream, from, std::slice::from_mut(value));
             }
         });
-        let alpha = Lanes::splat(span.alpha);
-        for (places, (first, second)) in clip.moving.chunks(4).zip(first.iter().zip(second)) {
-            let values = if span.alpha == 0.0 { *first } else { first.lerp(*second, alpha) };
+        let alpha = Lanes::<Baseline>::splat(span.alpha);
+        for (places, (first, second)) in clip.moving.chunks(WIDTH).zip(first.iter().zip(second)) {
+            let values = if span.alpha == 0.0 { *first } else { Lanes::of(*first).lerp(Lanes::of(*second), alpha).0 };
             for (place, value) in places.iter().zip(values.0) {
                 out[*place as usize] = value;
             }

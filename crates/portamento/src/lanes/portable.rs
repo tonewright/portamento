@@ -1,66 +1,102 @@
+//! Plain arithmetic, for any processor. The others are tested against it.
+
+use super::{Eight, Places, Processor, WIDTH};
+use crate::bits;
 use std::array::from_fn;
 
-macro_rules! binary {
-    ($($name:ident $op:tt),*) => {$(
-        #[inline(always)]
-        pub fn $name(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-            from_fn(|n| a[n] $op b[n])
-        }
-    )*};
-}
-binary!(add +, sub -, mul *, div /);
+#[derive(Clone, Copy)]
+pub struct Portable;
 
-macro_rules! bitwise {
-    ($($name:ident $op:expr),*) => {$(
-        #[inline(always)]
-        pub fn $name(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-            let op: fn(u32, u32) -> u32 = $op;
-            from_fn(|n| f32::from_bits(op(a[n].to_bits(), b[n].to_bits())))
-        }
-    )*};
-}
-bitwise!(and |a, b| a & b, xor |a, b| a ^ b, and_not |a, b| a & !b);
-
-/// All the bits of each lane that is equal.
 #[inline(always)]
-pub fn equal(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
-    from_fn(|n| f32::from_bits(if a[n] == b[n] { u32::MAX } else { 0 }))
+fn each(a: Eight, b: Eight, with: impl Fn(f32, f32) -> f32) -> Eight {
+    Eight(from_fn(|n| with(a.0[n], b.0[n])))
 }
 
 #[inline(always)]
-pub fn sqrt(a: [f32; 4]) -> [f32; 4] {
-    a.map(f32::sqrt)
+fn each_bits(a: Eight, b: Eight, with: impl Fn(u32, u32) -> u32) -> Eight {
+    each(a, b, |a, b| f32::from_bits(with(a.to_bits(), b.to_bits())))
 }
 
-#[inline(always)]
-pub fn from_bytes(bytes: [u8; 4]) -> [f32; 4] {
-    bytes.map(f32::from)
-}
-
-#[inline(always)]
-pub fn from_ints(ints: [i32; 4]) -> [f32; 4] {
-    ints.map(|n| n as f32)
-}
-
-#[inline(always)]
-pub fn transposed(rows: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
-    from_fn(|n| rows.map(|row| row[n]))
-}
-
-/// The parts of [`super::Places`], with two to the power of each one's bits in place of its scale. Whole floats have no
-/// bits here.
-#[inline(always)]
-pub fn places(mut at: u32, components: u32, bits: [u8; 4], raw_mark: u8) -> ([u32; 4], u32, u8, [f32; 4]) {
-    let (mut first, mut raw, mut powers) = ([0; 4], 0, [1.0; 4]);
-    for (n, bits) in bits.into_iter().enumerate() {
-        first[n] = at;
-        if bits == raw_mark {
-            raw |= 1 << n;
-            at += components * 32;
-        } else {
-            powers[n] = f32::from_bits((u32::from(bits) + 127) << 23);
-            at += components * u32::from(bits);
-        }
+impl Processor for Portable {
+    #[inline(always)]
+    fn add(a: Eight, b: Eight) -> Eight {
+        each(a, b, |a, b| a + b)
     }
-    (first, at, raw, powers)
+
+    #[inline(always)]
+    fn sub(a: Eight, b: Eight) -> Eight {
+        each(a, b, |a, b| a - b)
+    }
+
+    #[inline(always)]
+    fn mul(a: Eight, b: Eight) -> Eight {
+        each(a, b, |a, b| a * b)
+    }
+
+    #[inline(always)]
+    fn div(a: Eight, b: Eight) -> Eight {
+        each(a, b, |a, b| a / b)
+    }
+
+    #[inline(always)]
+    fn sqrt(a: Eight) -> Eight {
+        Eight(a.0.map(f32::sqrt))
+    }
+
+    #[inline(always)]
+    fn and(a: Eight, b: Eight) -> Eight {
+        each_bits(a, b, |a, b| a & b)
+    }
+
+    #[inline(always)]
+    fn xor(a: Eight, b: Eight) -> Eight {
+        each_bits(a, b, |a, b| a ^ b)
+    }
+
+    #[inline(always)]
+    fn and_not(a: Eight, b: Eight) -> Eight {
+        each_bits(a, b, |a, b| a & !b)
+    }
+
+    #[inline(always)]
+    fn equal(a: Eight, b: Eight) -> Eight {
+        each(a, b, |a, b| f32::from_bits(if a == b { u32::MAX } else { 0 }))
+    }
+
+    #[inline(always)]
+    fn from_bytes(bytes: [u8; WIDTH]) -> Eight {
+        Eight(bytes.map(f32::from))
+    }
+
+    #[inline(always)]
+    fn transposed(components: [Eight; 4]) -> [[f32; 4]; WIDTH] {
+        from_fn(|n| components.map(|component| component.0[n]))
+    }
+
+    #[inline(always)]
+    fn places(mut at: u32, components: u32, bits: [u8; WIDTH], raw_mark: u8) -> Places {
+        let (mut first, mut raw, mut powers) = ([0; WIDTH], 0, Eight([1.0; WIDTH]));
+        for (n, bits) in bits.into_iter().enumerate() {
+            first[n] = at;
+            if bits == raw_mark {
+                raw |= 1 << n;
+                at = at.wrapping_add(components * bits::WHOLE);
+            } else {
+                powers.0[n] = (1u32 << (bits % 32)) as f32;
+                at = at.wrapping_add(components * u32::from(bits));
+            }
+        }
+        Places { at: first, end: at, raw, powers }
+    }
+
+    #[inline(always)]
+    fn one(stream: &[u8], first: [usize; WIDTH], bits: [u8; WIDTH]) -> Eight {
+        Eight(from_fn(|n| bits::packed::<1>(stream, first[n], u32::from(bits[n]))[0] as f32))
+    }
+
+    #[inline(always)]
+    fn three(stream: &[u8], first: [usize; WIDTH], bits: [u8; WIDTH]) -> [Eight; 3] {
+        let tracks: [[i32; 3]; WIDTH] = from_fn(|n| bits::packed(stream, first[n], u32::from(bits[n])));
+        from_fn(|c| Eight(from_fn(|n| tracks[n][c] as f32)))
+    }
 }

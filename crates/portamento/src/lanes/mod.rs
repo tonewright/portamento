@@ -1,7 +1,5 @@
-//! Four floats at a time: SSE2 on x86-64, and plain arithmetic elsewhere. Where a processor has AVX2, a [`Work`] is
-//! compiled for it as well, and unpacks a track's components together.
-//!
-//! All of them give the same bits.
+//! Eight floats at a time, on whatever the processor has: [`Processor`] says what each kind does its own way, and [`best`]
+//! picks one at run time. All of them give the same bits.
 
 #[cfg(target_arch = "x86_64")]
 mod avx2;
@@ -10,145 +8,148 @@ mod portable;
 #[cfg(target_arch = "x86_64")]
 mod sse2;
 
-#[cfg(not(target_arch = "x86_64"))]
-use portable as arch;
 #[cfg(target_arch = "x86_64")]
-use sse2 as arch;
+pub(crate) use avx2::Avx2;
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) use portable::Portable as Baseline;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use sse2::Sse2 as Baseline;
 
-use crate::bits;
+use std::marker::PhantomData;
+use std::ops::{Add, Div, Mul, Sub};
 
+/// How many floats go together.
+pub(crate) const WIDTH: usize = 8;
+
+/// Eight floats in memory.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[repr(C, align(16))]
-pub(crate) struct Lanes(pub [f32; 4]);
+#[repr(C, align(32))]
+pub(crate) struct Eight(pub [f32; WIDTH]);
 
-/// A loop worth compiling once for each kind of processor.
+/// What one kind of processor does its own way. The methods are all `#[inline(always)]`, so that they take on what the
+/// function they are used in may use.
+pub(crate) trait Processor: Copy {
+    fn add(a: Eight, b: Eight) -> Eight;
+    fn sub(a: Eight, b: Eight) -> Eight;
+    fn mul(a: Eight, b: Eight) -> Eight;
+    fn div(a: Eight, b: Eight) -> Eight;
+    fn sqrt(a: Eight) -> Eight;
+
+    fn and(a: Eight, b: Eight) -> Eight;
+    fn xor(a: Eight, b: Eight) -> Eight;
+    /// The bits of `a` that `b` does not have.
+    fn and_not(a: Eight, b: Eight) -> Eight;
+    /// All the bits of each lane that is equal.
+    fn equal(a: Eight, b: Eight) -> Eight;
+
+    fn from_bytes(bytes: [u8; WIDTH]) -> Eight;
+
+    /// Eight vectors from the `x`, `y`, `z` and `w` of each.
+    fn transposed(components: [Eight; 4]) -> [[f32; 4]; WIDTH];
+
+    /// How eight values are packed, one after another from bit `at` on, each in so many `bits` a component. `raw_mark` bits
+    /// mean whole floats.
+    fn places(at: u32, components: u32, bits: [u8; WIDTH], raw_mark: u8) -> Places;
+
+    /// One packed component of eight tracks, by each one's first bit in the stream and its number of bits.
+    fn one(stream: &[u8], first: [usize; WIDTH], bits: [u8; WIDTH]) -> Eight;
+
+    /// Three packed components of eight tracks.
+    fn three(stream: &[u8], first: [usize; WIDTH], bits: [u8; WIDTH]) -> [Eight; 3];
+}
+
+/// Where packed values are in a sample.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Places {
+    /// The first bit of each.
+    pub at: [u32; WIDTH],
+    /// The first bit after them.
+    pub end: u32,
+    /// A bit for each that is whole floats.
+    pub raw: u8,
+    /// Two to the power of the bits of each one's components, and one for whole floats.
+    pub powers: Eight,
+}
+
+/// A loop worth compiling once for each kind of processor. Its method is `#[inline(always)]` too.
 pub(crate) trait Work {
-    /// Marked `#[inline(always)]`, so it takes on what the processor offers.
-    fn run<U: Unpack>(self);
-}
-
-/// How one kind of processor takes packed components out of a stream.
-pub(crate) trait Unpack {
-    /// The three components of four tracks: each track's first bit, and its bits a component.
-    fn three(stream: &[u8], first: [usize; 4], bits: [u8; 4]) -> [Lanes; 3];
-}
-
-/// Unpacks with plain integers.
-struct Plain;
-
-impl Unpack for Plain {
-    #[inline(always)]
-    fn three(stream: &[u8], first: [usize; 4], bits: [u8; 4]) -> [Lanes; 3] {
-        let [a, b, c, d]: [[i32; 3]; 4] = std::array::from_fn(|n| bits::packed(stream, first[n], u32::from(bits[n])));
-        std::array::from_fn(|n| Lanes::from_ints([a[n], b[n], c[n], d[n]]))
-    }
+    fn run<P: Processor>(self);
 }
 
 /// Do `work` with the best this processor has.
 #[inline]
 pub(crate) fn best(work: impl Work) {
     #[cfg(target_arch = "x86_64")]
-    if avx2::is_here() {
-        return avx2::run(work);
+    if Avx2::is_here() {
+        return Avx2::run(work);
     }
-    work.run::<Plain>();
+    work.run::<Baseline>();
 }
+
+/// Eight floats in a processor's hands.
+#[derive(Clone, Copy)]
+pub(crate) struct Lanes<P>(pub Eight, PhantomData<P>);
 
 macro_rules! operators {
     ($($trait:ident $method:ident),*) => {$(
-        impl std::ops::$trait for Lanes {
+        impl<P: Processor> $trait for Lanes<P> {
             type Output = Self;
             #[inline(always)]
             fn $method(self, other: Self) -> Self {
-                Self(arch::$method(self.0, other.0))
+                Self::of(P::$method(self.0, other.0))
             }
         }
     )*};
 }
 operators!(Add add, Sub sub, Mul mul, Div div);
 
-impl Lanes {
+impl<P: Processor> Lanes<P> {
+    #[inline(always)]
+    pub fn of(eight: Eight) -> Self {
+        Self(eight, PhantomData)
+    }
+
     #[inline(always)]
     pub fn splat(value: f32) -> Self {
-        Self([value; 4])
-    }
-
-    /// Four floats as a file stores them.
-    #[inline(always)]
-    pub fn from_file(bytes: &[u8; 16]) -> Self {
-        Self(std::array::from_fn(|n| f32::from_le_bytes([bytes[n * 4], bytes[n * 4 + 1], bytes[n * 4 + 2], bytes[n * 4 + 3]])))
+        Self::of(Eight([value; WIDTH]))
     }
 
     #[inline(always)]
-    pub fn from_bytes(bytes: [u8; 4]) -> Self {
-        Self(arch::from_bytes(bytes))
-    }
-
-    #[inline(always)]
-    pub fn from_ints(ints: [i32; 4]) -> Self {
-        Self(arch::from_ints(ints))
+    pub fn from_bytes(bytes: [u8; WIDTH]) -> Self {
+        Self::of(P::from_bytes(bytes))
     }
 
     #[inline(always)]
     pub fn abs(self) -> Self {
-        Self(arch::and_not(self.0, [-0.0; 4]))
-    }
-
-    /// All the bits of each lane that is zero, and none of the others'.
-    #[inline(always)]
-    pub fn is_zero(self) -> Self {
-        Self(arch::equal(self.0, [0.0; 4]))
-    }
-
-    /// `other` in the lanes `mask` has all the bits of.
-    #[inline(always)]
-    pub fn or_where(self, mask: Self, other: Self) -> Self {
-        Self(arch::xor(arch::and_not(self.0, mask.0), arch::and(other.0, mask.0)))
+        Self::of(P::and_not(self.0, Eight([-0.0; WIDTH])))
     }
 
     #[inline(always)]
     pub fn sqrt(self) -> Self {
-        Self(arch::sqrt(self.0))
+        Self::of(P::sqrt(self.0))
     }
 
     /// Each lane negated where the same lane of `sign` has its sign bit set.
     #[inline(always)]
     pub fn flipped_by(self, sign: Self) -> Self {
-        Self(arch::xor(self.0, arch::and(sign.0, [-0.0; 4])))
+        Self::of(P::xor(self.0, P::and(sign.0, Eight([-0.0; WIDTH]))))
+    }
+
+    /// All the bits of each lane that is zero, and none of the others'.
+    #[inline(always)]
+    pub fn is_zero(self) -> Self {
+        Self::of(P::equal(self.0, Eight::default()))
+    }
+
+    /// `other` in the lanes `mask` has all the bits of.
+    #[inline(always)]
+    pub fn or_where(self, mask: Self, other: Self) -> Self {
+        Self::of(P::xor(P::and_not(self.0, mask.0), P::and(other.0, mask.0)))
     }
 
     /// `self` at 0 and `other` at 1.
     #[inline(always)]
     pub fn lerp(self, other: Self, alpha: Self) -> Self {
         other * alpha + (self - self * alpha)
-    }
-
-    /// Four vectors of `x`, `y`, `z`, `w` from one of each, or the other way around.
-    #[inline(always)]
-    pub fn transposed([x, y, z, w]: [Self; 4]) -> [[f32; 4]; 4] {
-        arch::transposed([x.0, y.0, z.0, w.0])
-    }
-}
-
-/// How four values are packed: one after another from bit `at` on, in so many `bits` a component. `raw_mark` bits mean
-/// whole floats.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Places {
-    /// The first bit of each.
-    pub at: [u32; 4],
-    /// The first bit after them.
-    pub end: u32,
-    /// A bit for each that is whole floats.
-    pub raw: u8,
-    /// One over the largest number each one's components can hold, or 0 where they have no bits.
-    pub scale: Lanes,
-}
-
-impl Places {
-    #[inline(always)]
-    pub fn new(at: u32, components: u32, bits: [u8; 4], raw_mark: u8) -> Self {
-        let (at, end, raw, powers) = arch::places(at, components, bits, raw_mark);
-        let most = Lanes(powers) - Lanes::splat(1.0);
-        Self { at, end, raw, scale: (Lanes::splat(1.0) / most).or_where(most.is_zero(), Lanes::default()) }
     }
 }
