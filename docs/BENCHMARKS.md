@@ -40,9 +40,9 @@ original takes.
   core at high priority, and the programs took turns.
 - Each figure is the median of seven turns, and a turn the least of three passes over all the clips, or of forty for
   *open*.
-- Portamento was built with Rust 1.95 and Cargo's own release profile, and picks AVX2 by itself. The original is ACL 2.1.0 with HoYoverse's changes and
-  RTM 2.3.1, with its default settings, built by Visual Studio 2022 with `/O2 /Ob3`, once with `/arch:AVX2` and once
-  without. Its clips' versions were left open, as one program had to read both games.
+- Portamento was built with Rust 1.95 and Cargo's own release profile, and picks AVX2 by itself. The original is ACL
+  2.1.0 with HoYoverse's changes and RTM 2.3.1, with its default settings, built by Visual Studio 2022 with `/O2 /Ob3`,
+  once with `/arch:AVX2` and once without. Its clips' versions were left open, as one program had to read both games.
 
 **Not measured:** ACL 2.2; the original built by Clang; a clip compiled into the original as one known version, which
 would let it leave some checks out; AMD and ARM processors; and more than one thread.

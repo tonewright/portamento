@@ -2,6 +2,6 @@
 
 What changes for a program that uses Portamento, newest first.
 
-## Not yet released
+## 0.1.0
 
 The first version. The [README](README.md#formats) says what it reads.

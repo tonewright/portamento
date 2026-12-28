@@ -32,7 +32,7 @@ time.
 
 ```toml
 [dependencies]
-portamento = { git = "https://github.com/tonewright/portamento", branch = "main" }
+portamento = { git = "https://github.com/tonewright/portamento", tag = "v0.1.0" }
 ```
 
 Before 1.0 any minor version may change the interface, and the [changelog](CHANGELOG.md) says how to move. Portamento is
