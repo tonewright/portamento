@@ -115,6 +115,13 @@ fn aligned(window: &[u8; WINDOW], after: u64, forms: u64, track: usize) -> __m25
     }
 }
 
+/// The numbers in the high bits of each lane, all but the lowest `unused`.
+#[inline(always)]
+fn numbers(high: __m256, unused: __m256i) -> Eight {
+    // SAFETY: the processor has AVX2.
+    store(unsafe { _mm256_cvtepi32_ps(_mm256_srlv_epi32(_mm256_castps_si256(high), unused)) })
+}
+
 macro_rules! binary {
     ($($name:ident $intrinsic:ident),*) => {$(
         #[inline(always)]
@@ -155,7 +162,7 @@ impl Processor for Avx2 {
 
     #[inline(always)]
     fn transposed(components: [Eight; 4]) -> [[f32; 4]; WIDTH] {
-        let [x, y, z, w] = components.map(|component| load(&component));
+        let [x, y, z, w] = [load(&components[0]), load(&components[1]), load(&components[2]), load(&components[3])];
         // SAFETY: the processor has AVX2, and each store is to an array of four floats, which can lie anywhere.
         unsafe {
             let (xy, zw) = (_mm256_unpacklo_ps(x, y), _mm256_unpacklo_ps(z, w));
@@ -214,20 +221,14 @@ impl Processor for Avx2 {
         unsafe {
             let (ab, cd) = (_mm256_unpacklo_ps(a, b), _mm256_unpacklo_ps(c, d));
             let (ab_high, cd_high) = (_mm256_unpackhi_ps(a, b), _mm256_unpackhi_ps(c, d));
-            let components = [
-                _mm256_shuffle_ps::<FIRST_TWO>(ab, cd),
-                _mm256_shuffle_ps::<LAST_TWO>(ab, cd),
-                _mm256_shuffle_ps::<FIRST_TWO>(ab_high, cd_high),
-            ];
             // A form is eight times the bits of a component, and the bits before it. A shift by all 32 bits leaves nothing, as it
             // should where a component has none.
             let bits = _mm256_srli_epi32::<3>(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(form as i64)));
             let unused = _mm256_sub_epi32(_mm256_set1_epi32(32), bits);
-            let numbers = [0, 1, 2].map(|n| _mm256_srlv_epi32(_mm256_castps_si256(components[n]), unused));
             [
-                store(_mm256_cvtepi32_ps(numbers[0])),
-                store(_mm256_cvtepi32_ps(numbers[1])),
-                store(_mm256_cvtepi32_ps(numbers[2])),
+                numbers(_mm256_shuffle_ps::<FIRST_TWO>(ab, cd), unused),
+                numbers(_mm256_shuffle_ps::<LAST_TWO>(ab, cd), unused),
+                numbers(_mm256_shuffle_ps::<FIRST_TWO>(ab_high, cd_high), unused),
             ]
         }
     }

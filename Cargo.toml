@@ -23,15 +23,10 @@ broken_intra_doc_links = "deny"
 private_intra_doc_links = "deny"
 
 [workspace.dependencies]
-thiserror = "2"
-
 portamento = { path = "crates/portamento" }
 clips = { path = "tools/clips" }
 
 [profile.dev]
 opt-level = 1
 
-[profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 1
+# There is no release profile, so that what is measured here is what a program that sets none gets too.

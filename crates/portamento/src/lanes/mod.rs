@@ -115,6 +115,9 @@ pub(crate) struct Places {
 }
 
 /// A loop worth compiling once for each kind of processor. Its method is `#[inline(always)]` too.
+///
+/// It must not use a [`Processor`] in a closure for `array::map` or `array::from_fn`. Those are not compiled for the
+/// processor, and then each instruction in the closure is a call.
 pub(crate) trait Work {
     fn run<P: Processor>(self);
 }
