@@ -92,6 +92,7 @@ impl Processor for Sse2 {
         let low = places(at, components, low, raw_mark);
         let high = places(low.end, components, high, raw_mark);
         let byte = at / 8;
+        // Shifts by three divide and multiply by the eight bits of a byte.
         // SAFETY: x86-64 has SSE2.
         let (after, form) = unsafe {
             let (start, inside) = (_mm_set1_epi32((byte * 8) as i32), _mm_set1_epi32(7));

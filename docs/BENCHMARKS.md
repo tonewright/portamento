@@ -30,8 +30,9 @@ HoYoverse's version and a database. The figures are nanoseconds for each bone of
 eight times in each clip, but for the curves of five clips that [the original misreads](DESIGN.md#exactness). A few clips
 of ACL 1 are read by neither.
 
-**Opening uses the memory of the last clip**, as the original does with its context. A clip that is opened with memory of
-its own, by plain `read`, takes a quarter to a half longer, which is about as long as the original takes.
+**Opening uses the memory of the last clip.** The original's context has a fixed size, and takes none. A clip that is
+opened with memory of its own, by plain `read`, takes a quarter to a half longer, which is about as long as the
+original takes.
 
 **How it was measured:**
 

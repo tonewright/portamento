@@ -21,21 +21,38 @@ using namespace acl;
 
 namespace {
 ansi_allocator heap;
+
+constexpr uint32_t word = 4;
+
+// A buffer of tracks begins with its size and its hash, and has these further on. Offsets in it count from the end of its
+// header.
+constexpr uint32_t hash_at = word, sealed = 2 * word, version_at = 12, flags_at = 28, header_size = 32;
+constexpr uint32_t has_database = 1 << 8;
+constexpr uint32_t database_tag = 0xac11db01;
+
+// How a component that is a whole float is marked: in transforms, in those of version 8, and as a rate of floats.
+constexpr uint8_t whole_mark = 31, whole_mark_8 = 32, whole_rate = 24;
+
+// The original can read this far past the end of a buffer.
+constexpr size_t past_the_end = 15;
+
 struct part { const void* data; uint32_t size; };
 std::vector<uint8_t> pack = { 'P', 'A', 'C', 'K', 0, 0, 0, 0 };
 
 void put(const std::string& name, part transforms, part floats, part database = {}, part bulk = {}) {
-	const auto number = [](uint32_t n) { const uint8_t* b = reinterpret_cast<const uint8_t*>(&n); pack.insert(pack.end(), b, b + 4); };
+	const auto number = [](uint32_t n) { const uint8_t* b = reinterpret_cast<const uint8_t*>(&n); pack.insert(pack.end(), b, b + word); };
 	const part parts[] = { transforms, floats, database, bulk };
 	for (const part& p : parts) number(p.size);
 	number(uint32_t(name.size()));
 	pack.insert(pack.end(), name.begin(), name.end());
+	// Each at a multiple of 16, where the original wants its buffers.
 	for (const part& p : parts) {
 		pack.resize((pack.size() + 15) & ~size_t(15));
 		const uint8_t* data = static_cast<const uint8_t*>(p.data);
 		pack.insert(pack.end(), data, data + p.size);
 	}
-	++pack[4];
+	// The count of clips, which stay fewer than a byte holds.
+	++pack[word];
 }
 
 void check(const error_result& result) {
@@ -43,6 +60,8 @@ void check(const error_result& result) {
 }
 
 part of(const compressed_tracks* tracks) { return { tracks, tracks->get_size() }; }
+
+constexpr float two_pi = 6.2831853F;
 
 // Bone 0 is at rest, bone 1 holds still elsewhere, and the rest move: one a long way, one hardly at all, one only at first.
 // A clip to add to another has scales around zero, and `exact` leaves a bone in seven no room for error.
@@ -56,7 +75,7 @@ track_array_qvvf bones(uint32_t count, uint32_t samples, bool scaled, bool loops
 		if (added) desc.default_value.scale = rtm::vector_zero();
 		track_qvvf track = track_qvvf::make_reserve(desc, heap, samples, 30.0F);
 		for (uint32_t n = 0; n < samples; ++n) {
-			const float turn = samples > 1 ? float(n) / float(samples - 1) * 6.2831853F : 1.0F, own = float(bone) * 0.7F;
+			const float turn = samples > 1 ? float(n) / float(samples - 1) * two_pi : 1.0F, own = float(bone) * 0.7F;
 			const bool settled = bone == 4 && n > samples / 3 && !loops;
 			const float reach = bone == 0 ? 0.0F : bone == 3 ? 0.002F : settled ? 0.4F : 1.0F;
 			const float phase = bone == 1 || settled ? 1.0F : turn;
@@ -123,22 +142,25 @@ struct bit_writer {
 // The first eight bytes are the size and the hash of the rest.
 void seal(std::vector<uint8_t>& buffer) {
 	set(buffer, 0, uint32_t(buffer.size()));
-	set(buffer, 4, hash32(buffer.data() + 8, buffer.size() - 8));
+	set(buffer, hash_at, hash32(buffer.data() + sealed, buffer.size() - sealed));
 }
 
 // ACL 2.1's own first version, 8, marks a whole float with 32 bits, where 10 has 31.
 void as_version_8(const char* name, const compressed_tracks& tracks) {
 	std::vector<uint8_t> clip(reinterpret_cast<const uint8_t*>(&tracks), reinterpret_cast<const uint8_t*>(&tracks) + tracks.get_size());
 	uint32_t fields[13];
-	std::memcpy(fields, clip.data() + 32, sizeof(fields));
-	set(clip, 12, uint16_t(8));
+	std::memcpy(fields, clip.data() + header_size, sizeof(fields));
+	const uint32_t segments = fields[0], formats = fields[1], headers = fields[9];
+	// The last of a segment's four words says where its formats are.
+	const uint32_t segment_row = 4 * word, data_at = 3 * word;
+	set(clip, version_at, uint16_t(8));
 	uint32_t marks = 0;
-	for (uint32_t segment = 0; segment < fields[0]; ++segment) {
+	for (uint32_t segment = 0; segment < segments; ++segment) {
 		uint32_t data;
-		std::memcpy(&data, clip.data() + 32 + fields[9] + segment * 16 + 12, 4);
-		for (uint32_t n = 0; n < fields[1]; ++n) {
-			uint8_t& bits = clip[32 + data + n];
-			if (bits == 31) { bits = 32; ++marks; }
+		std::memcpy(&data, clip.data() + header_size + headers + segment * segment_row + data_at, sizeof(data));
+		for (uint32_t n = 0; n < formats; ++n) {
+			uint8_t& bits = clip[header_size + data + n];
+			if (bits == whole_mark) { bits = whole_mark_8; ++marks; }
 		}
 	}
 	if (marks == 0) { std::fprintf(stderr, "%s has no whole floats\n", name); std::exit(1); }
@@ -150,12 +172,12 @@ void as_version_8(const char* name, const compressed_tracks& tracks) {
 void as_version_7(const char* name, const compressed_tracks& tracks) {
 	std::vector<uint8_t> clip(reinterpret_cast<const uint8_t*>(&tracks), reinterpret_cast<const uint8_t*>(&tracks) + tracks.get_size());
 	uint32_t rates;
-	std::memcpy(&rates, clip.data() + 32 + 4, 4);
-	set(clip, 12, uint16_t(7));
+	std::memcpy(&rates, clip.data() + header_size + word, sizeof(rates));
+	set(clip, version_at, uint16_t(7));
 	for (uint32_t n = 0; n < tracks.get_num_tracks(); ++n) {
-		uint8_t& rate = clip[32 + rates + n];
-		if (rate != 0 && rate != 24 && (rate < 3 || rate > 19)) { std::fprintf(stderr, "ACL 2.0 has no %u bits\n", rate); std::exit(1); }
-		rate = rate == 0 ? 0 : rate == 24 ? 18 : uint8_t(rate - 2);
+		uint8_t& rate = clip[header_size + rates + n];
+		if (rate != 0 && rate != whole_rate && (rate < 3 || rate > 19)) { std::fprintf(stderr, "ACL 2.0 has no %u bits\n", rate); std::exit(1); }
+		rate = rate == 0 ? 0 : rate == whole_rate ? 18 : uint8_t(rate - 2);
 	}
 	seal(clip);
 	put(name, {}, { clip.data(), uint32_t(clip.size()) });
@@ -164,7 +186,7 @@ void as_version_7(const char* name, const compressed_tracks& tracks) {
 // Nothing public writes HoYoverse's layout of floats with a database, so this turns the usual one into it: segments of 16
 // samples, of which the first and the last stay, and the rest go to the two tiers and the clip by turns.
 void hoyoverse(const char* name, const compressed_tracks& tracks) {
-	const uint8_t* source = reinterpret_cast<const uint8_t*>(&tracks) + 32;
+	const uint8_t* source = reinterpret_cast<const uint8_t*>(&tracks) + header_size;
 	uint32_t fields[5];
 	std::memcpy(fields, source, sizeof(fields));
 	const uint32_t count = tracks.get_num_tracks(), samples = tracks.get_num_samples_per_track(), pose_bits = fields[0];
@@ -172,7 +194,9 @@ void hoyoverse(const char* name, const compressed_tracks& tracks) {
 	const float* constants = reinterpret_cast<const float*>(source + fields[2]);
 	const float* ranges = reinterpret_cast<const float*>(source + fields[3]);
 
-	std::vector<uint32_t> kinds((count + 15) / 16);
+	// Two bits a track, the first in the highest: 0 at rest, 1 constant, 2 moving.
+	const uint32_t in_word = 16;
+	std::vector<uint32_t> kinds((count + in_word - 1) / in_word);
 	std::vector<uint8_t> formats;
 	std::vector<float> kept_constants, kept_ranges;
 	for (uint32_t n = 0; n < count; ++n) {
@@ -182,31 +206,34 @@ void hoyoverse(const char* name, const compressed_tracks& tracks) {
 			if (kind == 1) kept_constants.push_back(*constants);
 			++constants;
 		} else {
-			const bool whole = rates[n] == 24;
+			const bool whole = rates[n] == whole_rate;
 			kept_ranges.push_back(whole ? 0.0F : ranges[0]);
 			kept_ranges.push_back(whole ? 1.0F : ranges[1]);
 			ranges += whole ? 0 : 2;
 			formats.push_back(rates[n]);
 		}
-		kinds[n / 16] |= kind << (30 - 2 * (n % 16));
+		kinds[n / in_word] |= kind << (2 * (in_word - 1 - n % in_word));
 	}
 
 	const uint32_t of_segment = 16, segments = (samples + of_segment - 1) / of_segment;
-	std::vector<uint8_t> clip(32 + 28);
-	std::memcpy(clip.data(), &tracks, 32);
-	set(clip, 12, uint16_t(compressed_tracks_version16::vHoYo));
-	set(clip, 28, uint32_t(1) << 8);
-	const auto here = [&clip]() { return uint32_t(clip.size() - 32); };
-	const auto field = [&clip](uint32_t n, uint32_t value) { set(clip, 32 + n * 4, value); };
+	// What a clip or a chunk says of a segment, and the table that a database makes of them when it is read.
+	const uint32_t segment_row = 5 * word, table_header = 2 * word, table_row = 4 * word;
+	// The seven fields that are set below.
+	std::vector<uint8_t> clip(header_size + 7 * word);
+	std::memcpy(clip.data(), &tracks, header_size);
+	set(clip, version_at, uint16_t(compressed_tracks_version16::vHoYo));
+	set(clip, flags_at, has_database);
+	const auto here = [&clip]() { return uint32_t(clip.size() - header_size); };
+	const auto field = [&clip](uint32_t n, uint32_t value) { set(clip, header_size + n * word, value); };
 	field(0, uint32_t(formats.size()));
 	field(1, segments);
 	for (uint32_t n = 0; n < segments; ++n) append(clip, n * of_segment);
 	append(clip, ~0U);
 	field(2, here());
 	const size_t headers = clip.size();
-	clip.resize(clip.size() + segments * 20);
+	clip.resize(clip.size() + segments * segment_row);
 	field(3, here());
-	for (uint32_t word : kinds) append(clip, word);
+	for (uint32_t of_word : kinds) append(clip, of_word);
 	field(4, here());
 	append(clip, 0U);
 	field(5, here());
@@ -214,15 +241,18 @@ void hoyoverse(const char* name, const compressed_tracks& tracks) {
 	field(6, here());
 	for (float value : kept_ranges) append(clip, value);
 
+	// A chunk has three words, and then a row for each segment.
+	const uint32_t chunk_header = 3 * word;
 	std::vector<uint8_t> tiers[2];
 	for (uint32_t tier = 0; tier < 2; ++tier) {
 		append(tiers[tier], 0U);
 		append(tiers[tier], 0U);
 		append(tiers[tier], segments);
-		tiers[tier].resize(12 + segments * 20);
+		tiers[tier].resize(chunk_header + segments * segment_row);
 	}
 	for (uint32_t segment = 0; segment < segments; ++segment) {
 		const uint32_t first = segment * of_segment, last = std::min(first + of_segment, samples) - 1;
+		// Those of the two tiers, and of the clip.
 		uint32_t kept[3] = {};
 		bit_writer stream[3];
 		for (uint32_t n = first; n <= last; ++n) {
@@ -230,43 +260,46 @@ void hoyoverse(const char* name, const compressed_tracks& tracks) {
 			kept[to] |= 0x80000000U >> (n - first);
 			stream[to].copy(source + fields[4], size_t(n) * pose_bits, pose_bits);
 		}
-		align(clip, 4);
+		align(clip, word);
 		const uint32_t header[] = { pose_bits, 0, 0, here(), kept[2] };
-		std::memcpy(clip.data() + headers + segment * 20, header, 20);
+		std::memcpy(clip.data() + headers + segment * segment_row, header, segment_row);
 		clip.insert(clip.end(), formats.begin(), formats.end());
-		align(clip, 4);
+		align(clip, word);
 		clip.insert(clip.end(), stream[2].bytes.begin(), stream[2].bytes.end());
 		for (uint32_t tier = 0; tier < 2; ++tier) {
-			align(tiers[tier], 4);
-			const uint32_t row[] = { 0, kept[tier], uint32_t(tiers[tier].size()), 0, 8 + segment * 16 };
-			std::memcpy(tiers[tier].data() + 12 + segment * 20, row, 20);
+			align(tiers[tier], word);
+			const uint32_t row[] = { 0, kept[tier], uint32_t(tiers[tier].size()), 0, table_header + segment * table_row };
+			std::memcpy(tiers[tier].data() + chunk_header + segment * segment_row, row, segment_row);
 			tiers[tier].insert(tiers[tier].end(), stream[tier].bytes.begin(), stream[tier].bytes.end());
 		}
 	}
-	clip.resize(clip.size() + 15);
+	clip.resize(clip.size() + past_the_end);
 	seal(clip);
 	uint32_t hash;
-	std::memcpy(&hash, clip.data() + 4, 4);
+	std::memcpy(&hash, clip.data() + hash_at, sizeof(hash));
 
 	std::vector<uint8_t> bulk;
 	for (std::vector<uint8_t>& tier : tiers) {
-		tier.resize(tier.size() + 15);
-		align(tier, 4);
-		set(tier, 4, uint32_t(tier.size()));
-		for (uint32_t segment = 0; segment < segments; ++segment) set(tier, 12 + segment * 20, hash);
+		tier.resize(tier.size() + past_the_end);
+		align(tier, word);
+		set(tier, word, uint32_t(tier.size()));
+		for (uint32_t segment = 0; segment < segments; ++segment) set(tier, chunk_header + segment * segment_row, hash);
 		bulk.insert(bulk.end(), tier.begin(), tier.end());
 	}
-	std::vector<uint8_t> database(8);
+	std::vector<uint8_t> database(sealed);
 	const uint32_t medium = uint32_t(tiers[0].size()), low = uint32_t(tiers[1].size());
-	append(database, 0xac11db01U);
+	append(database, database_tag);
 	append(database, uint32_t(compressed_tracks_version16::vHoYo));
-	const uint32_t header[] = { 1, 1, 1024 * 1024, 1, segments, 56 + 16, medium, low, ~0U, ~0U };
+	// A chunk for each tier, the most bytes of one, a clip, its segments, and where the list of clips is: after the header
+	// and a row of two words for each chunk. The samples are not in the database.
+	const uint32_t most = 1024 * 1024, header_end = 64 - sealed, clips_at = header_end + 2 * 2 * word;
+	const uint32_t header[] = { 1, 1, most, 1, segments, clips_at, medium, low, ~0U, ~0U };
 	for (uint32_t value : header) append(database, value);
 	append(database, hash32(tiers[0].data(), medium));
 	append(database, hash32(tiers[1].data(), low));
 	const uint32_t rows[] = { medium, 0, low, 0, hash, 0 };
 	for (uint32_t value : rows) append(database, value);
-	database.resize(database.size() + 15);
+	database.resize(database.size() + past_the_end);
 	seal(database);
 	const auto whole = [](const std::vector<uint8_t>& bytes) { return part{ bytes.data(), uint32_t(bytes.size()) }; };
 	put(name, {}, whole(clip), whole(database), whole(bulk));

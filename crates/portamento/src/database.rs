@@ -125,7 +125,7 @@ impl<'a> Database<'a> {
             Bulk::Inline if !header.is_inline => return Err(Error::Inconsistent("the database's samples are not in it")),
             Bulk::Inline => [Some(part(bytes, at[0], sizes[0])?), Some(part(bytes, at[1], sizes[1])?)],
             Bulk::Joined(all) => {
-                [Some(part(Bytes(all), 0, sizes[0])?), Some(part(Bytes(all), sizes[0].next_multiple_of(4), sizes[1])?)]
+                [Some(part(Bytes(all), 0, sizes[0])?), Some(part(Bytes(all), sizes[0].next_multiple_of(WORD), sizes[1])?)]
             }
             Bulk::Apart { medium, lowest } => {
                 let tiers = [medium, lowest];

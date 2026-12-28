@@ -96,6 +96,7 @@ impl<'a> Transforms<'a> {
             still.resize(header.tracks, at_rest);
             return Ok(Self { header, still, moving, sections: Sections::default(), ranges, motion: [None; 3], timeline: None });
         }
+        // Thirteen words, and then the first sample of each segment.
         const SIZE: usize = 13 * WORD;
         let [segments, packed, r, t, s, cr, ct, cs, database_row, headers, motion_at, constants, ranges_at] = source.u32s(0)?.map(|n| n as usize);
         let (counts, constant) = ([r, t, s], [cr, ct, cs]);

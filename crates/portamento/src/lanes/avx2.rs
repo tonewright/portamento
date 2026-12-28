@@ -48,6 +48,7 @@ static MOVES: [Moves; 256] = {
     // A byte with its high bit set is moved nowhere, and leaves a zero.
     let mut all = [Moves { bytes: [0x80; 16], before: [0; 16] }; 256];
     let mut n = 0;
+    // The last form is that of the widest component, seven bits into its byte.
     while n <= MOST as usize * 8 + 7 {
         let mut c = 0;
         while c < 3 {
@@ -92,6 +93,13 @@ const FARTHEST: usize = 128;
 
 /// A one in each of eight bytes.
 const EACH: u64 = 0x0101_0101_0101_0101;
+
+/// The part of eight [forms](Spots::form) that says how many bits are before a track in its byte.
+const BEFORE: u64 = 7 * EACH;
+
+/// For a shuffle: the first two floats of one half and then those of the other, or the last two of each.
+const FIRST_TWO: i32 = 0b01_00_01_00;
+const LAST_TWO: i32 = 0b11_10_11_10;
 
 /// The three components of two tracks, each in the high bits of a lane of its own. Each track has a byte that says where in
 /// the window it begins, and one that says which [`MOVES`] are its own.
@@ -154,10 +162,10 @@ impl Processor for Avx2 {
             let (xy_high, zw_high) = (_mm256_unpackhi_ps(x, y), _mm256_unpackhi_ps(z, w));
             // Each has a vector of the first four, and one of the last four.
             let pairs = [
-                _mm256_shuffle_ps::<0b01_00_01_00>(xy, zw),
-                _mm256_shuffle_ps::<0b11_10_11_10>(xy, zw),
-                _mm256_shuffle_ps::<0b01_00_01_00>(xy_high, zw_high),
-                _mm256_shuffle_ps::<0b11_10_11_10>(xy_high, zw_high),
+                _mm256_shuffle_ps::<FIRST_TWO>(xy, zw),
+                _mm256_shuffle_ps::<LAST_TWO>(xy, zw),
+                _mm256_shuffle_ps::<FIRST_TWO>(xy_high, zw_high),
+                _mm256_shuffle_ps::<LAST_TWO>(xy_high, zw_high),
             ];
             let mut vectors = [[0.0; 4]; WIDTH];
             for (n, pair) in pairs.into_iter().enumerate() {
@@ -197,8 +205,8 @@ impl Processor for Avx2 {
         };
         // A sample can begin inside a byte, which moves every track by as many bits, and some of them into the next byte.
         let (after, form) = (u64::from_le_bytes(spots.after), u64::from_le_bytes(spots.form));
-        let before = (form & (7 * EACH)) + (from % 8) as u64 * EACH;
-        let (after, forms) = (after + (before >> 3 & EACH), form & !(7 * EACH) | before & (7 * EACH));
+        let before = (form & BEFORE) + (from % 8) as u64 * EACH;
+        let (after, forms) = (after + (before >> 3 & EACH), form & !BEFORE | before & BEFORE);
         // Each half has four tracks, so that turning rows to columns inside the halves gives them in order.
         let (a, b) = (aligned(window, after, forms, 0), aligned(window, after, forms, 1));
         let (c, d) = (aligned(window, after, forms, 2), aligned(window, after, forms, 3));
@@ -207,11 +215,12 @@ impl Processor for Avx2 {
             let (ab, cd) = (_mm256_unpacklo_ps(a, b), _mm256_unpacklo_ps(c, d));
             let (ab_high, cd_high) = (_mm256_unpackhi_ps(a, b), _mm256_unpackhi_ps(c, d));
             let components = [
-                _mm256_shuffle_ps::<0b01_00_01_00>(ab, cd),
-                _mm256_shuffle_ps::<0b11_10_11_10>(ab, cd),
-                _mm256_shuffle_ps::<0b01_00_01_00>(ab_high, cd_high),
+                _mm256_shuffle_ps::<FIRST_TWO>(ab, cd),
+                _mm256_shuffle_ps::<LAST_TWO>(ab, cd),
+                _mm256_shuffle_ps::<FIRST_TWO>(ab_high, cd_high),
             ];
-            // A shift by all 32 bits leaves nothing, as it should where there are none.
+            // A form is eight times the bits of a component, and the bits before it. A shift by all 32 bits leaves nothing, as it
+            // should where a component has none.
             let bits = _mm256_srli_epi32::<3>(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(form as i64)));
             let unused = _mm256_sub_epi32(_mm256_set1_epi32(32), bits);
             let numbers = [0, 1, 2].map(|n| _mm256_srlv_epi32(_mm256_castps_si256(components[n]), unused));

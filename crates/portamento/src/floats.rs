@@ -158,6 +158,7 @@ fn split<'a>(
     database: Option<&Database<'a>>,
     memory: &mut FloatMemory,
 ) -> Result<Timeline<'a>, Error> {
+    // Seven words, and then the first sample of each segment.
     const SIZE: usize = 7 * WORD;
     if header.kind != Kind::Floats(1) {
         return Err(Error::Inconsistent("only tracks of one float can have a database"));

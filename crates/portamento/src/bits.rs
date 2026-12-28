@@ -42,5 +42,5 @@ pub(crate) fn packed<const C: usize>(stream: &[u8], bit: usize, bits: u32) -> [i
 pub(crate) fn raw<const C: usize>(stream: &[u8], bit: usize) -> [f32; C] {
     let byte = bit / 8;
     let floats = u128::from_be_bytes(first(stream.get(byte..).unwrap_or_default())) << (bit % 8);
-    std::array::from_fn(|n| f32::from_bits((floats >> (96 - n * WHOLE as usize)) as u32))
+    std::array::from_fn(|n| f32::from_bits((floats >> (u128::BITS - (n as u32 + 1) * WHOLE)) as u32))
 }
