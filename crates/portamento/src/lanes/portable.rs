@@ -3,7 +3,7 @@
 
 //! Plain arithmetic, for any processor. The others are tested against it.
 
-use super::{Eight, Places, Processor, WIDTH};
+use super::{Eight, Places, Processor, Spots, WIDTH};
 use crate::bits;
 use std::array::from_fn;
 
@@ -77,31 +77,30 @@ impl Processor for Portable {
     }
 
     #[inline(always)]
+    fn components(vectors: [[f32; 4]; WIDTH]) -> [Eight; 4] {
+        from_fn(|c| Eight(vectors.map(|vector| vector[c])))
+    }
+
+    #[inline(always)]
     fn places(mut at: u32, components: u32, bits: [u8; WIDTH], raw_mark: u8) -> Places {
-        let (mut first, mut raw, mut powers) = ([0; WIDTH], 0, Eight([1.0; WIDTH]));
-        let mut packed = [0; WIDTH];
+        let byte = at / 8;
+        let (mut spots, mut raw, mut powers) = (Spots { byte, ..Spots::default() }, 0, Eight([1.0; WIDTH]));
         for (n, bits) in bits.into_iter().enumerate() {
-            first[n] = at;
+            (spots.after[n], spots.form[n]) = ((at.wrapping_sub(byte * 8) / 8) as u8, (at % 8) as u8);
             if bits == raw_mark {
                 raw |= 1 << n;
                 at = at.wrapping_add(components * bits::WHOLE);
             } else if u32::from(bits) <= bits::MOST {
-                packed[n] = bits;
+                spots.form[n] += bits * 8;
                 powers.0[n] = (1u32 << bits) as f32;
                 at = at.wrapping_add(components * u32::from(bits));
             }
         }
-        Places { at: first, end: at, bits: packed, raw, powers }
+        Places { spots, end: at, raw, powers }
     }
 
     #[inline(always)]
-    fn one(stream: &[u8], first: [usize; WIDTH], bits: [u8; WIDTH]) -> Eight {
-        Eight(from_fn(|n| bits::packed::<1>(stream, first[n], u32::from(bits[n]))[0] as f32))
-    }
-
-    #[inline(always)]
-    fn three(stream: &[u8], first: [usize; WIDTH], bits: [u8; WIDTH]) -> [Eight; 3] {
-        let tracks: [[i32; 3]; WIDTH] = from_fn(|n| bits::packed(stream, first[n], u32::from(bits[n])));
-        from_fn(|c| Eight(from_fn(|n| tracks[n][c] as f32)))
+    fn from_ints(ints: [i32; WIDTH]) -> Eight {
+        Eight(ints.map(|n| n as f32))
     }
 }

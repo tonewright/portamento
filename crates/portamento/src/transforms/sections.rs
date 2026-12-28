@@ -4,9 +4,9 @@
 //! The three parts of a sample: every moving rotation, then translation, then scale.
 
 use crate::bits;
-use crate::bytes::{row, Bytes, WORD};
+use crate::bytes::{first, floats, row, Bytes, WORD};
 use crate::header::Flags;
-use crate::lanes::{best, Eight, Lanes, Processor, Work, WIDTH};
+use crate::lanes::{best, Baseline, Eight, Lanes, Processor, Work, WIDTH};
 use crate::packed::{Pack, Range};
 use crate::timeline::Timeline;
 use crate::Error;
@@ -61,10 +61,9 @@ impl Sections {
     const IN_SEGMENT: usize = LIMITS;
     const IN_CLIP: usize = LIMITS * WORD;
 
-    /// The bits of a track's whole floats in a part.
-    fn whole_bits(&self, part: usize) -> u32 {
-        let components = if part == 0 && self.rotations == Rotations::Whole { 4 } else { 3 };
-        components * bits::WHOLE
+    /// How many components of a part's tracks are stored.
+    pub fn components(&self, part: usize) -> u32 {
+        if part == 0 && self.rotations == Rotations::Whole { 4 } else { 3 }
     }
 
     /// Whether every segment's sample has room for the parts that are whole floats. Packed ones are counted by their
@@ -74,7 +73,7 @@ impl Sections {
             let [moved, scaled] = segment.starts;
             let sizes = [moved, scaled - moved, segment.pose_bits - scaled];
             let parts = self.parts.iter().zip(sizes).enumerate();
-            parts.into_iter().all(|(n, (part, size))| part.packed || part.tracks as u64 * u64::from(self.whole_bits(n)) <= u64::from(size))
+            parts.into_iter().all(|(n, (part, size))| part.packed || part.tracks as u64 * u64::from(self.components(n) * bits::WHOLE) <= u64::from(size))
         })
     }
 
@@ -114,8 +113,9 @@ impl Sections {
         (self.ranges_at(data) + ranges).next_multiple_of(WORD)
     }
 
-    pub fn clip_ranges(&self, bytes: Bytes) -> Result<Vec<Range<3>>, Error> {
-        let mut ranges = Vec::with_capacity(self.eights());
+    /// Add the range over the whole clip of each eight tracks.
+    pub fn clip_ranges(&self, bytes: Bytes, ranges: &mut Vec<Range<3>>) -> Result<(), Error> {
+        ranges.reserve(self.eights());
         let mut at = 0;
         for (n, part) in self.parts.iter().enumerate() {
             if !part.packed {
@@ -123,10 +123,15 @@ impl Sections {
                 continue;
             }
             let size = part.tracks * Self::IN_CLIP;
-            ranges.extend(bytes.slice(at, size)?.chunks(WIDTH * Self::IN_CLIP).map(if n == 0 { range_by_fours } else { range_by_track }));
+            let eights = bytes.slice(at, size)?.chunks(WIDTH * Self::IN_CLIP);
+            if n == 0 {
+                ranges.extend(eights.map(range_by_fours));
+            } else {
+                ranges.extend(eights.map(range_by_track));
+            }
             at += size;
         }
-        Ok(ranges)
+        Ok(())
     }
 
     /// How every eight tracks are packed in one segment.
@@ -136,30 +141,47 @@ impl Sections {
 }
 
 /// Up to eight tracks of `N` floats each, one float of up to four tracks after another.
+#[inline(always)]
 pub(super) fn by_fours<const N: usize>(bytes: &[u8]) -> [Eight; N] {
-    let mut floats = [Eight::default(); N];
-    for (half, four) in bytes.chunks(4 * N * WORD).enumerate() {
-        for (eight, bytes) in floats.iter_mut().zip(four.chunks_exact(four.len() / N)) {
-            eight.0[half * 4..][..4].copy_from_slice(&row(bytes));
+    const FOUR: usize = 4 * WORD;
+    let (low, high) = bytes.split_at(bytes.len().min(N * FOUR));
+    let half = |bytes: &[u8]| -> [[f32; 4]; N] {
+        match bytes.as_chunks::<FOUR>().0.first_chunk::<N>() {
+            Some(rows) => rows.map(|row| floats(&row)),
+            None => {
+                let mut rows = bytes.chunks_exact((bytes.len() / N).max(WORD));
+                std::array::from_fn(|_| rows.next().map_or([0.0; 4], row))
+            }
         }
-    }
-    floats
+    };
+    joined(half(low), half(high))
 }
 
+/// Vectors of eight from their halves.
+#[inline(always)]
+fn joined<const N: usize>(low: [[f32; 4]; N], high: [[f32; 4]; N]) -> [Eight; N] {
+    std::array::from_fn(|n| {
+        let ([a, b, c, d], [e, f, g, h]) = (low[n], high[n]);
+        Eight([a, b, c, d, e, f, g, h])
+    })
+}
+
+#[inline(always)]
 fn range_by_fours(bytes: &[u8]) -> Range<3> {
     let [x, y, z, to_x, to_y, to_z] = by_fours(bytes);
     Range { min: [x, y, z], extent: [to_x, to_y, to_z] }
 }
 
+#[inline(always)]
 fn range_by_track(bytes: &[u8]) -> Range<3> {
-    let mut range = Range::default();
-    for (n, track) in bytes.chunks_exact(Sections::IN_CLIP).enumerate() {
-        let (min, extent) = track.split_at(Sections::IN_CLIP / 2);
-        for ((into, from), (to, extent)) in range.min.iter_mut().zip(row(min)).zip(range.extent.iter_mut().zip(row(extent))) {
-            (into.0[n], to.0[n]) = (from, extent);
-        }
+    let (mut first, mut last) = ([[0.0; 4]; WIDTH], [[0.0; 4]; WIDTH]);
+    let tracks = bytes.as_chunks::<{ Sections::IN_CLIP }>().0;
+    for ((first, last), track) in first.iter_mut().zip(&mut last).zip(tracks) {
+        // The two rows of four overlap, as there are six floats.
+        (*first, *last) = (row(&track[..4 * WORD]), row(&track[2 * WORD..]));
     }
-    range
+    let ([x, y, z, to_x], [_, _, to_y, to_z]) = (Baseline::components(first), Baseline::components(last));
+    Range { min: [x, y, z], extent: [to_x, to_y, to_z] }
 }
 
 struct Prepare<'a> {
@@ -184,11 +206,11 @@ impl Work for Prepare<'_> {
             let own;
             (own, out) = out.split_at_mut(part.eights());
             if !part.packed {
-                let step = sections.whole_bits(n);
                 for (eight, out) in own.iter_mut().enumerate() {
-                    let tracks = (part.tracks - eight * WIDTH).min(WIDTH) as u32;
-                    *out = Pack { at: std::array::from_fn(|n| at.wrapping_add(n as u32 * step)), raw: ((1u32 << tracks) - 1) as u8, ..Pack::default() };
-                    at = at.wrapping_add(tracks * step);
+                    let tracks = part.tracks - eight * WIDTH;
+                    let formats = std::array::from_fn(|n| if n < tracks { raw_mark } else { 0 });
+                    *out = Pack::default();
+                    at = out.set::<P>(at, sections.components(n), formats, raw_mark);
                 }
                 continue;
             }
@@ -208,26 +230,20 @@ impl Work for Prepare<'_> {
 
 /// How the packed tracks of one part are, from bit `at` of a sample on. `ranges` is empty where the clip is one segment.
 #[inline(always)]
-fn fill<P: Processor, const BY_COMPONENT: bool>(out: &mut [Pack<3>], mut at: u32, formats: &[u8], ranges: &[u8], raw_mark: u8) {
+fn fill<P: Processor, const BY_FOURS: bool>(out: &mut [Pack<3>], mut at: u32, formats: &[u8], ranges: &[u8], raw_mark: u8) {
     let mut ranges = ranges.chunks(WIDTH * Sections::IN_SEGMENT);
     for (formats, out) in formats.chunks(WIDTH).zip(out) {
-        let formats = eight(formats);
-        at = out.set::<P>(at, formats, raw_mark);
-        out.range = ranges.next().map_or_else(Range::default, |ranges| segment_range::<P, BY_COMPONENT>(ranges, formats));
+        let formats = first(formats);
+        at = out.set::<P>(at, 3, formats, raw_mark);
+        out.range = ranges.next().map_or_else(Range::default, |ranges| segment_range::<P, BY_FOURS>(ranges, formats));
     }
-}
-
-/// Up to eight bytes, with zeros after them.
-#[inline(always)]
-fn eight(bytes: &[u8]) -> [u8; WIDTH] {
-    bytes.first_chunk().copied().unwrap_or_else(|| std::array::from_fn(|n| bytes.get(n).copied().unwrap_or(0)))
 }
 
 /// The range in a segment of up to eight tracks: six bytes each, the least `x`, `y` and `z` and then the extents. They are
 /// stored one component of four tracks at a time, or one track at a time.
 #[inline(always)]
-fn segment_range<P: Processor, const BY_COMPONENT: bool>(ranges: &[u8], formats: [u8; WIDTH]) -> Range<3> {
-    let rows: [Lanes<P>; 6] = if BY_COMPONENT {
+fn segment_range<P: Processor, const BY_FOURS: bool>(ranges: &[u8], formats: [u8; WIDTH]) -> Range<3> {
+    let rows: [Lanes<P>; 6] = if BY_FOURS {
         let fours = ranges.as_chunks::<4>().0;
         let low: &[[u8; 4]; 6] = fours.first_chunk().unwrap_or(&[[0; 4]; 6]);
         let high: &[[u8; 4]; 6] = fours.last_chunk().unwrap_or(low);
@@ -242,7 +258,7 @@ fn segment_range<P: Processor, const BY_COMPONENT: bool>(ranges: &[u8], formats:
     // A track that holds still in the segment has its value here instead, in two bytes a component.
     let still = Lanes::from_bytes(formats).is_zero();
     let value = |c: usize| {
-        let (high, low) = if BY_COMPONENT { (rows[c * 2], rows[c * 2 + 1]) } else { (rows[c * 2 + 1], rows[c * 2]) };
+        let (high, low) = if BY_FOURS { (rows[c * 2], rows[c * 2 + 1]) } else { (rows[c * 2 + 1], rows[c * 2]) };
         (high * Lanes::splat(256.0) + low) * Lanes::splat(1.0 / f32::from(u16::MAX))
     };
     let byte = Lanes::splat(1.0 / f32::from(u8::MAX));

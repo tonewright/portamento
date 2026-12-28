@@ -5,10 +5,9 @@
 //! used.
 #![allow(unsafe_code)]
 
-use super::{Eight, Places, Processor, WIDTH};
+use super::{Eight, Places, Processor, Spots, WIDTH};
 use crate::bits;
 use std::arch::x86_64::*;
-use std::array::from_fn;
 
 #[derive(Clone, Copy)]
 pub struct Sse2;
@@ -30,13 +29,6 @@ fn store([low, high]: Halves) -> Eight {
         _mm_store_ps(floats.0.as_mut_ptr().add(4), high);
     }
     floats
-}
-
-#[inline(always)]
-fn to_floats(ints: [i32; WIDTH]) -> Eight {
-    let [a, b, c, d, e, f, g, h] = ints;
-    // SAFETY: x86-64 has SSE2.
-    store(unsafe { [_mm_cvtepi32_ps(_mm_setr_epi32(a, b, c, d)), _mm_cvtepi32_ps(_mm_setr_epi32(e, f, g, h))] })
 }
 
 macro_rules! binary {
@@ -75,13 +67,7 @@ impl Processor for Sse2 {
     #[inline(always)]
     fn transposed(components: [Eight; 4]) -> [[f32; 4]; WIDTH] {
         let [x, y, z, w] = components.map(|component| load(&component));
-        // SAFETY: x86-64 has SSE2.
-        let [low, high] = from_fn(|half| unsafe {
-            let (x, y, z, w) = (x[half], y[half], z[half], w[half]);
-            let (xy, zw) = (_mm_unpacklo_ps(x, y), _mm_unpacklo_ps(z, w));
-            let (xy_high, zw_high) = (_mm_unpackhi_ps(x, y), _mm_unpackhi_ps(z, w));
-            [_mm_movelh_ps(xy, zw), _mm_movehl_ps(zw, xy), _mm_movelh_ps(xy_high, zw_high), _mm_movehl_ps(zw_high, xy_high)]
-        });
+        let (low, high) = (turned([x[0], y[0], z[0], w[0]]), turned([x[1], y[1], z[1], w[1]]));
         let vector = |vector: __m128| {
             let mut floats = [0.0; 4];
             // SAFETY: the array has room for the four floats, which can lie anywhere.
@@ -93,30 +79,45 @@ impl Processor for Sse2 {
     }
 
     #[inline(always)]
+    fn components(vectors: [[f32; 4]; WIDTH]) -> [Eight; 4] {
+        // SAFETY: each array has four floats, which can lie anywhere.
+        let [a, b, c, d, e, f, g, h] = vectors.map(|vector| unsafe { _mm_loadu_ps(vector.as_ptr()) });
+        let ([x, y, z, w], [x_high, y_high, z_high, w_high]) = (turned([a, b, c, d]), turned([e, f, g, h]));
+        [store([x, x_high]), store([y, y_high]), store([z, z_high]), store([w, w_high])]
+    }
+
+    #[inline(always)]
     fn places(at: u32, components: u32, bits: [u8; WIDTH], raw_mark: u8) -> Places {
         let [low, high] = widened(bits);
         let low = places(at, components, low, raw_mark);
         let high = places(low.end, components, high, raw_mark);
-        let mut at = [0; WIDTH];
-        // SAFETY: both halves are inside the eight numbers, which can lie anywhere, and x86-64 has SSE2.
-        let bits = unsafe {
-            _mm_storeu_si128(at.as_mut_ptr().cast(), low.first);
-            _mm_storeu_si128(at.as_mut_ptr().add(4).cast(), high.first);
-            let words = _mm_packs_epi32(low.bits, high.bits);
-            _mm_cvtsi128_si64(_mm_packus_epi16(words, words)).to_le_bytes()
+        let byte = at / 8;
+        // SAFETY: x86-64 has SSE2.
+        let (after, form) = unsafe {
+            let (start, inside) = (_mm_set1_epi32((byte * 8) as i32), _mm_set1_epi32(7));
+            let after = |four: &Four| _mm_srli_epi32::<3>(_mm_sub_epi32(four.first, start));
+            let form = |four: &Four| _mm_or_si128(_mm_slli_epi32::<3>(four.bits), _mm_and_si128(four.first, inside));
+            (narrowed([after(&low), after(&high)]), narrowed([form(&low), form(&high)]))
         };
-        Places { at, end: high.end, bits, raw: low.raw | high.raw << 4, powers: store([low.powers, high.powers]) }
+        let spots = Spots { byte, after, form };
+        Places { spots, end: high.end, raw: low.raw | high.raw << 4, powers: store([low.powers, high.powers]) }
     }
 
     #[inline(always)]
-    fn one(stream: &[u8], first: [usize; WIDTH], bits: [u8; WIDTH]) -> Eight {
-        to_floats(from_fn(|n| bits::packed::<1>(stream, first[n], u32::from(bits[n]))[0]))
+    fn from_ints([a, b, c, d, e, f, g, h]: [i32; WIDTH]) -> Eight {
+        // SAFETY: x86-64 has SSE2.
+        store(unsafe { [_mm_cvtepi32_ps(_mm_setr_epi32(a, b, c, d)), _mm_cvtepi32_ps(_mm_setr_epi32(e, f, g, h))] })
     }
+}
 
-    #[inline(always)]
-    fn three(stream: &[u8], first: [usize; WIDTH], bits: [u8; WIDTH]) -> [Eight; 3] {
-        let tracks: [[i32; 3]; WIDTH] = from_fn(|n| bits::packed(stream, first[n], u32::from(bits[n])));
-        from_fn(|c| to_floats(from_fn(|n| tracks[n][c])))
+/// Rows to columns.
+#[inline(always)]
+fn turned([a, b, c, d]: [__m128; 4]) -> [__m128; 4] {
+    // SAFETY: x86-64 has SSE2.
+    unsafe {
+        let (ab, cd) = (_mm_unpacklo_ps(a, b), _mm_unpacklo_ps(c, d));
+        let (ab_high, cd_high) = (_mm_unpackhi_ps(a, b), _mm_unpackhi_ps(c, d));
+        [_mm_movelh_ps(ab, cd), _mm_movehl_ps(cd, ab), _mm_movelh_ps(ab_high, cd_high), _mm_movehl_ps(cd_high, ab_high)]
     }
 }
 
@@ -128,6 +129,16 @@ fn widened(bytes: [u8; WIDTH]) -> [__m128i; 2] {
         let none = _mm_setzero_si128();
         let words = _mm_unpacklo_epi8(_mm_cvtsi64_si128(i64::from_le_bytes(bytes)), none);
         [_mm_unpacklo_epi16(words, none), _mm_unpackhi_epi16(words, none)]
+    }
+}
+
+/// Eight numbers that fit a byte each, as bytes.
+#[inline(always)]
+fn narrowed([low, high]: [__m128i; 2]) -> [u8; WIDTH] {
+    // SAFETY: x86-64 has SSE2.
+    unsafe {
+        let words = _mm_packs_epi32(low, high);
+        _mm_cvtsi128_si64(_mm_packus_epi16(words, words)).to_le_bytes()
     }
 }
 

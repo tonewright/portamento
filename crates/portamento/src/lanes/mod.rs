@@ -20,6 +20,8 @@ pub(crate) use portable::Portable as Baseline;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use sse2::Sse2 as Baseline;
 
+use crate::bits;
+use std::array::from_fn;
 use std::marker::PhantomData;
 use std::ops::{Add, Div, Mul, Sub};
 
@@ -48,34 +50,67 @@ pub(crate) trait Processor: Copy {
     fn equal(a: Eight, b: Eight) -> Eight;
 
     fn from_bytes(bytes: [u8; WIDTH]) -> Eight;
+    fn from_ints(ints: [i32; WIDTH]) -> Eight;
 
     /// Eight vectors from the `x`, `y`, `z` and `w` of each.
     fn transposed(components: [Eight; 4]) -> [[f32; 4]; WIDTH];
+
+    /// The `x`, `y`, `z` and `w` of eight vectors.
+    fn components(vectors: [[f32; 4]; WIDTH]) -> [Eight; 4];
 
     /// How eight values are packed, one after another from bit `at` on, each in so many `bits` a component. `raw_mark` bits
     /// mean whole floats.
     fn places(at: u32, components: u32, bits: [u8; WIDTH], raw_mark: u8) -> Places;
 
-    /// One packed component of eight tracks, by each one's first bit in the stream and its number of bits.
-    fn one(stream: &[u8], first: [usize; WIDTH], bits: [u8; WIDTH]) -> Eight;
+    /// One packed component of eight tracks, in the sample that begins at bit `from` of a stream.
+    #[inline(always)]
+    fn one(stream: &[u8], from: usize, spots: &Spots) -> Eight {
+        Self::from_ints(from_fn(|n| bits::packed::<1>(stream, spots.first(from, n), spots.bits(n))[0]))
+    }
 
-    /// Three packed components of eight tracks.
-    fn three(stream: &[u8], first: [usize; WIDTH], bits: [u8; WIDTH]) -> [Eight; 3];
+    /// Three packed components of each.
+    #[inline(always)]
+    fn three(stream: &[u8], from: usize, spots: &Spots) -> [Eight; 3] {
+        let tracks: [[i32; 3]; WIDTH] = from_fn(|n| bits::packed(stream, spots.first(from, n), spots.bits(n)));
+        from_fn(|c| Self::from_ints(from_fn(|n| tracks[n][c])))
+    }
 }
 
-/// Where packed values are in a sample.
+/// Where eight packed values are in a sample, one after another.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Spots {
+    /// The byte the first one begins in.
+    pub byte: u32,
+    /// How many bytes after that each one begins.
+    pub after: [u8; WIDTH],
+    /// The bits before each in its byte, and eight times the bits of its components. There are none for whole floats, and none
+    /// for a number no version packs with, which only a damaged file has.
+    pub form: [u8; WIDTH],
+}
+
+impl Spots {
+    /// The first bit of a value in the sample that begins at bit `from`.
+    #[inline(always)]
+    pub fn first(&self, from: usize, n: usize) -> usize {
+        from + (self.byte as usize + usize::from(self.after[n])) * 8 + usize::from(self.form[n] % 8)
+    }
+
+    /// How many bits each component of a value has.
+    #[inline(always)]
+    pub fn bits(&self, n: usize) -> u32 {
+        u32::from(self.form[n] / 8)
+    }
+}
+
+/// What a segment's formats say of eight tracks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Places {
-    /// The first bit of each.
-    pub at: [u32; WIDTH],
+    pub spots: Spots,
     /// The first bit after them.
     pub end: u32,
-    /// The bits of each one's components: none for whole floats, and none for a number no version packs with, which only a
-    /// damaged file has.
-    pub bits: [u8; WIDTH],
     /// A bit for each that is whole floats.
     pub raw: u8,
-    /// Two to the power of those bits.
+    /// Two to the power of the bits of each one's components.
     pub powers: Eight,
 }
 

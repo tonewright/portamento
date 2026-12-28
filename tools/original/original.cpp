@@ -252,7 +252,7 @@ void time(const std::vector<clip>& clips, const std::string& mode, int passes) {
 	}
 	std::sort(times.begin(), times.end());
 	const double median = times[times.size() / 2];
-	std::printf("%s: median %.1f ms, least %.1f, most %.1f; %llu bones, %.2f ns a bone\n", mode.c_str(), median, times.front(), times.back(),
+	std::printf("%s: median %.3f ms, least %.3f, most %.3f; %llu bones, %.2f ns a bone\n", mode.c_str(), median, times.front(), times.back(),
 		static_cast<unsigned long long>(done), median * 1e6 / double(done));
 }
 }

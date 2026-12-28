@@ -31,19 +31,23 @@ mod floats;
 mod header;
 mod kept;
 mod lanes;
+mod motion;
 mod packed;
 mod timeline;
 mod transforms;
+mod version;
 
+pub use bytes::is_intact;
 pub use database::{Bulk, Database, DatabaseHeader};
 pub use error::Error;
-pub use floats::{FloatPlayer, Floats};
-pub use header::{Header, Kind, Version};
-pub use transforms::{Transform, TransformPlayer, Transforms};
+pub use floats::{FloatMemory, FloatPlayer, Floats};
+pub use header::Header;
+pub use transforms::{Transform, TransformMemory, TransformPlayer, Transforms};
+pub use version::{Kind, Version};
 
 const _: () = {
     const fn shared<T: Send + Sync>() {}
-    shared::<(Transforms, TransformPlayer, Floats, FloatPlayer, Database)>();
+    shared::<(Transforms, TransformMemory, TransformPlayer, Floats, FloatMemory, FloatPlayer, Database)>();
 };
 
 #[cfg(doctest)]

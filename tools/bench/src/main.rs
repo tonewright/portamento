@@ -4,7 +4,9 @@
 //! Compares the poses of a file of clips with those the original decoder wrote, or times the same work that
 //! `tools/original` times.
 
-use portamento::{Bulk, Database, DatabaseHeader, Error, FloatPlayer, Floats, Header, Transform, TransformPlayer, Transforms};
+use portamento::{
+    Bulk, Database, DatabaseHeader, Error, FloatMemory, FloatPlayer, Floats, Header, Transform, TransformMemory, TransformPlayer, Transforms,
+};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -15,23 +17,41 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let read = |path: &str| std::fs::read(path).unwrap_or_else(|error| panic!("{path}: {error}"));
-    let done = match args[..] {
-        ["compare", pack, poses] => compare(&clips::clips(&read(pack)), &read(poses)),
-        [mode, pack] => time(mode, &clips::clips(&read(pack)), 5),
-        [mode, pack, passes] => passes.parse().is_ok_and(|passes| time(mode, &clips::clips(&read(pack)), passes)),
-        _ => false,
+    let usage = || {
+        eprintln!("{USAGE}");
+        ExitCode::FAILURE
     };
-    if done {
-        return ExitCode::SUCCESS;
+    match args[..] {
+        ["compare", pack, poses] => {
+            if compare(&clips::clips(&read(pack)), &read(poses)) { ExitCode::SUCCESS } else { ExitCode::from(2) }
+        }
+        [mode @ ("open" | "every" | "play" | "seek"), pack, ref passes @ ..] => {
+            let passes = match passes {
+                [] => 5,
+                [passes] => passes.parse().unwrap_or(0),
+                _ => 0,
+            };
+            if passes == 0 {
+                return usage();
+            }
+            time(mode, &clips::clips(&read(pack)), passes);
+            ExitCode::SUCCESS
+        }
+        _ => usage(),
     }
-    eprintln!("{USAGE}");
-    ExitCode::FAILURE
 }
 
 /// Both kinds of tracks of a clip, as games store them side by side.
 struct Clip<'a> {
     transforms: Option<Transforms<'a>>,
     floats: Option<Floats<'a>>,
+}
+
+/// What a clip is read in, and its memory once it is done with.
+#[derive(Default)]
+struct Memory {
+    transforms: TransformMemory,
+    floats: FloatMemory,
 }
 
 #[derive(Default)]
@@ -47,7 +67,7 @@ struct Pose {
 }
 
 impl<'a> Clip<'a> {
-    fn read(clip: &clips::Clip<'a>) -> Result<Self, Error> {
+    fn read(clip: &clips::Clip<'a>, memory: &mut Memory) -> Result<Self, Error> {
         let some = |bytes: &'a [u8]| (!bytes.is_empty()).then_some(bytes);
         let database = some(clip.database).map(|bytes| {
             let bulk = if DatabaseHeader::read(bytes)?.is_inline { Bulk::Inline } else { Bulk::Joined(clip.bulk) };
@@ -55,9 +75,16 @@ impl<'a> Clip<'a> {
         });
         let database = database.transpose()?;
         Ok(Self {
-            transforms: some(clip.transforms).map(|bytes| Transforms::read(bytes, database.as_ref())).transpose()?,
-            floats: some(clip.floats).map(|bytes| Floats::read(bytes, database.as_ref())).transpose()?,
+            transforms: some(clip.transforms).map(|bytes| Transforms::read_in(&mut memory.transforms, bytes, database.as_ref())).transpose()?,
+            floats: some(clip.floats).map(|bytes| Floats::read_in(&mut memory.floats, bytes, database.as_ref())).transpose()?,
         })
+    }
+
+    fn into_memory(self) -> Memory {
+        Memory {
+            transforms: self.transforms.map(Transforms::into_memory).unwrap_or_default(),
+            floats: self.floats.map(Floats::into_memory).unwrap_or_default(),
+        }
     }
 
     fn header(&self) -> &Header {
@@ -92,6 +119,7 @@ struct Found {
     worst: f32,
 }
 
+/// Whether every clip the original reads has its poses.
 fn compare(clips: &[clips::Clip], poses: &[u8]) -> bool {
     let poses: Vec<_> = clips::poses(poses).collect();
     assert_eq!(clips.len(), poses.len(), "the poses are of another file of clips");
@@ -99,11 +127,11 @@ fn compare(clips: &[clips::Clip], poses: &[u8]) -> bool {
     let (mut wrong, mut refused, mut only_there) = (0, 0, 0);
     let mut player = Player::default();
     for (clip, poses) in clips.iter().zip(poses) {
-        let read = match Clip::read(clip) {
+        let read = match Clip::read(clip, &mut Memory::default()) {
             Ok(read) => read,
             Err(error) => {
                 refused += 1;
-                if !poses.rows.is_empty() {
+                if !poses.is_empty() {
                     only_there += 1;
                     println!("{}: {error}, which the original reads", clip.name);
                 }
@@ -112,7 +140,7 @@ fn compare(clips: &[clips::Clip], poses: &[u8]) -> bool {
         };
         let mut pose = Pose::for_each([&read]);
         let before = found;
-        for row in &poses.rows {
+        for row in &poses {
             player.pose(&read, row[0], &mut pose);
             let ours = pose.transforms.iter().flat_map(|transform| <[f32; 10]>::from(*transform)).map(|value| (0, value));
             let ours: Vec<_> = ours.chain(pose.floats.iter().map(|value| (1, *value))).collect();
@@ -133,33 +161,29 @@ fn compare(clips: &[clips::Clip], poses: &[u8]) -> bool {
         println!("{kind}: {values} values, {} with other bits, {worst} off at most", values - same);
     }
     println!("{} clips, {wrong} with a difference, {refused} refused", clips.len());
-    if wrong + only_there > 0 {
-        std::process::exit(2);
-    }
-    true
+    wrong + only_there == 0
 }
 
 /// Poses a second, and the time of the one pose of `open`. These and the numbers of `seek` are as in `original.cpp`.
 const POSES: f32 = 60.0;
 const FIRST: f32 = 0.1;
 
-fn time(mode: &str, clips: &[clips::Clip], passes: usize) -> bool {
-    if !["open", "every", "play", "seek"].contains(&mode) || passes == 0 {
-        return false;
-    }
-    let read: Vec<_> = clips.iter().filter_map(|clip| Clip::read(clip).ok()).collect();
+fn time(mode: &str, clips: &[clips::Clip], passes: usize) {
+    let read: Vec<_> = clips.iter().filter_map(|clip| Clip::read(clip, &mut Memory::default()).ok()).collect();
     let mut pose = Pose::for_each(&read);
     let mut players: Vec<_> = read.iter().map(|clip| (clip, Player::default())).collect();
-    let mut opener = Player::default();
+    let (mut opener, mut memory) = (Player::default(), Memory::default());
     let mut bones = 0;
     let mut times: Vec<f64> = (0..passes)
         .map(|_| {
             bones = 0;
             let from = Instant::now();
             if mode == "open" {
-                for clip in clips.iter().filter_map(|clip| Clip::read(clip).ok()) {
+                for clip in clips {
+                    let Ok(clip) = Clip::read(clip, &mut memory) else { continue };
                     opener.pose(&clip, FIRST, &mut pose);
                     bones += clip.sizes().0;
+                    memory = clip.into_memory();
                 }
                 return from.elapsed().as_secs_f64() * 1e3;
             }
@@ -187,6 +211,5 @@ fn time(mode: &str, clips: &[clips::Clip], passes: usize) -> bool {
         .collect();
     times.sort_by(f64::total_cmp);
     let median = times[times.len() / 2];
-    println!("{mode}: median {median:.1} ms, least {:.1}, most {:.1}; {bones} bones, {:.2} ns a bone", times[0], times[times.len() - 1], median * 1e6 / bones as f64);
-    true
+    println!("{mode}: median {median:.3} ms, least {:.3}, most {:.3}; {bones} bones, {:.2} ns a bone", times[0], times[times.len() - 1], median * 1e6 / bones as f64);
 }

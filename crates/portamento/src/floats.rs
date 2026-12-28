@@ -4,11 +4,12 @@
 //! Tracks of one to four floats: curves, colours, whatever a game animates beside its bones.
 
 use crate::bits;
-use crate::bytes::{words, Bytes, WORD};
+use crate::bytes::{floats, words, Bytes, WORD};
 use crate::kept::Kept;
+use crate::motion::Motion;
 use crate::lanes::{best, Baseline, Eight, Lanes, Processor, Work, WIDTH};
 use crate::packed::{Pack, Range};
-use crate::timeline::{Key, Layout, Span, Timeline};
+use crate::timeline::{Key, Layout, Segment, Span, Timeline};
 use crate::{Database, Error, Header, Kind};
 
 /// A clip of float tracks, read and checked, whose samples are still packed.
@@ -23,48 +24,58 @@ pub struct Floats<'a> {
     moving: Vec<u32>,
     /// The range of each eight moving floats.
     ranges: Vec<Range<1>>,
-    formats: Formats,
+    /// How many bits each moving one has, unless its segment says.
+    bits: Vec<u8>,
     /// None where there is nothing to decode.
     timeline: Option<Timeline<'a>>,
 }
 
-/// How many tracks a word says the kind of in HoYoverse's layout, in two bits each, the first in the highest.
-const KINDS: usize = 16;
-
-/// Where the number of bits of each moving float is.
-#[derive(Clone, Debug)]
-enum Formats {
-    /// The same in every sample.
-    Fixed(Vec<u8>),
-    /// One byte each at the start of a segment, which names a rate.
-    BySegment,
-}
-
-/// What reading one of the two layouts finds.
-struct Parts<'a> {
+/// Memory for [`Floats`], as [`TransformMemory`](crate::TransformMemory) is for transforms.
+#[derive(Clone, Debug, Default)]
+pub struct FloatMemory {
     still: Vec<f32>,
     moving: Vec<u32>,
     ranges: Vec<Range<1>>,
-    formats: Formats,
-    timeline: Timeline<'a>,
+    bits: Vec<u8>,
+    segments: Vec<Segment>,
 }
 
 impl<'a> Floats<'a> {
     /// Read a buffer of float tracks, and `database` if part of them was split into one.
     pub fn read(bytes: &'a [u8], database: Option<&Database<'a>>) -> Result<Self, Error> {
+        Self::read_in(&mut FloatMemory::default(), bytes, database)
+    }
+
+    /// The same, with the memory of a clip that was read before.
+    pub fn read_in(memory: &mut FloatMemory, bytes: &'a [u8], database: Option<&Database<'a>>) -> Result<Self, Error> {
         let header = Header::read(bytes)?;
         let Kind::Floats(width) = header.kind else { return Err(Error::OtherKind(header.kind)) };
         let source = Bytes(Bytes(bytes).slice(0, header.size)?).from(Header::END)?;
         let width = usize::from(width);
-        if header.tracks == 0 || header.samples == 0 {
+        let mut memory = std::mem::take(memory);
+        let FloatMemory { still, moving, ranges, bits, .. } = &mut memory;
+        still.clear();
+        moving.clear();
+        ranges.clear();
+        bits.clear();
+        let timeline = if header.tracks == 0 || header.samples == 0 {
             // What says how each is packed is there all the same, which bounds what a false number of tracks can take.
-            source.slice(0, header.tracks.div_ceil(KINDS) * WORD)?;
-            let (still, formats) = (vec![0.0; header.tracks * width], Formats::Fixed(Vec::new()));
-            return Ok(Self { header, width, still, moving: Vec::new(), ranges: Vec::new(), formats, timeline: None });
-        }
-        let parts = if header.has_database() { split(&header, source, database)? } else { whole(&header, source, width)? };
-        let Parts { still, moving, ranges, formats, timeline } = parts;
-        Ok(Self { header, width, still, moving, ranges, formats, timeline: Some(timeline) })
+            source.slice(0, Motion::size(header.tracks))?;
+            memory.still.resize(header.tracks * width, 0.0);
+            None
+        } else if header.has_database() {
+            Some(split(&header, source, database, &mut memory)?)
+        } else {
+            Some(whole(&header, source, width, &mut memory)?)
+        };
+        let FloatMemory { still, moving, ranges, bits, .. } = memory;
+        Ok(Self { header, width, still, moving, ranges, bits, timeline })
+    }
+
+    /// The memory the clip was read in, for [another](Self::read_in).
+    pub fn into_memory(self) -> FloatMemory {
+        let segments = self.timeline.map(|timeline| timeline.segments).unwrap_or_default();
+        FloatMemory { still: self.still, moving: self.moving, ranges: self.ranges, bits: self.bits, segments }
     }
 
     /// What the buffer says of itself.
@@ -89,32 +100,31 @@ impl<'a> Floats<'a> {
 
     /// How the moving floats are packed in one segment.
     fn packs(&self, timeline: &Timeline, segment: u32, out: &mut [Pack<1>]) {
-        let (named, rates) = match &self.formats {
-            Formats::Fixed(bits) => (bits.as_slice(), None),
-            Formats::BySegment => {
-                let (bytes, at) = timeline.data(segment);
-                (&bytes[at..], Some(self.header.version.rates()))
-            }
+        // Where its segment says it, that is as the name of a rate.
+        let (named, rates) = if self.header.has_database() {
+            let (bytes, at) = timeline.data(segment);
+            (&bytes[at..], Some(self.header.version.rates()))
+        } else {
+            (self.bits.as_slice(), None)
         };
         let mut at = 0;
         for (out, named) in out.iter_mut().zip(named[..self.moving.len()].chunks(WIDTH)) {
             let bits = std::array::from_fn(|n| {
                 named.get(n).map_or(0, |named| rates.map_or(*named, |rates| rates.get(usize::from(*named)).copied().unwrap_or(0)))
             });
-            at = out.set::<Baseline>(at, bits, bits::WHOLE as u8);
+            at = out.set::<Baseline>(at, 1, bits, bits::WHOLE as u8);
         }
     }
 }
 
 /// The usual layout: every sample of every track in one run, and one number of bits a track.
-fn whole<'a>(header: &Header, source: Bytes<'a>, width: usize) -> Result<Parts<'a>, Error> {
-    let [pose_bits, named, constants, ranges, samples] = source.u32s(0)?;
+fn whole<'a>(header: &Header, source: Bytes<'a>, width: usize, memory: &mut FloatMemory) -> Result<Timeline<'a>, Error> {
+    let FloatMemory { still, moving, ranges, bits: all_bits, segments } = memory;
+    let [pose_bits, named, constants, limits, samples] = source.u32s(0)?;
     let named = source.slice(named as usize, header.tracks)?;
     let rates = header.version.rates();
-    let mut still = vec![0.0; header.tracks * width];
-    let values = still.len();
-    let (mut moving, mut fixed, mut limits) = (Vec::with_capacity(values), Vec::with_capacity(values), Vec::with_capacity(values));
-    let (mut constants, mut ranges) = (source.from(constants as usize)?, source.from(ranges as usize)?);
+    still.resize(header.tracks * width, 0.0);
+    let (mut constants, mut limits) = (source.from(constants as usize)?, source.from(limits as usize)?);
     let mut sample_bits = 0u64;
     for (track, named) in named.iter().enumerate() {
         let bits = rates.get(usize::from(*named)).copied();
@@ -126,64 +136,60 @@ fn whole<'a>(header: &Header, source: Bytes<'a>, width: usize) -> Result<Parts<'
             continue;
         }
         moving.extend(of_track.map(|n| n as u32));
-        fixed.resize(moving.len(), bits);
         if u32::from(bits) == bits::WHOLE {
-            limits.resize(moving.len(), [0.0, 1.0]);
+            add(ranges, all_bits.len(), std::iter::repeat_n([0.0, 1.0], width));
         } else {
-            let (least, extents) = (take(&mut ranges, width)?, take(&mut ranges, width)?);
-            limits.extend(least.zip(extents).map(|(min, extent)| [min, extent]));
+            let (least, extents) = (take(&mut limits, width)?, take(&mut limits, width)?);
+            add(ranges, all_bits.len(), least.zip(extents).map(|(min, extent)| [min, extent]));
         }
+        all_bits.resize(moving.len(), bits);
     }
     if sample_bits != u64::from(pose_bits) {
         return Err(Error::Inconsistent("a sample is not as long as its tracks"));
     }
-    let timeline = Timeline::plain(header, source.0, samples as usize, pose_bits)?;
-    Ok(Parts { still, moving, ranges: by_eights(&limits), formats: Formats::Fixed(fixed), timeline })
+    Timeline::plain(header, source.0, samples as usize, pose_bits, std::mem::take(segments))
 }
 
 /// HoYoverse's layout for tracks with a database: segments as transform tracks have, and two bits a track to say whether
 /// it moves.
-fn split<'a>(header: &Header, source: Bytes<'a>, database: Option<&Database<'a>>) -> Result<Parts<'a>, Error> {
+fn split<'a>(
+    header: &Header,
+    source: Bytes<'a>,
+    database: Option<&Database<'a>>,
+    memory: &mut FloatMemory,
+) -> Result<Timeline<'a>, Error> {
     const SIZE: usize = 7 * WORD;
     if header.kind != Kind::Floats(1) {
         return Err(Error::Inconsistent("only tracks of one float can have a database"));
     }
-    let [formats, segments, headers, kinds, database_row, constants, ranges] = source.u32s(0)?.map(|n| n as usize);
-    let kinds = words(source.slice(kinds, header.tracks.div_ceil(KINDS) * WORD)?);
-    let kinds = kinds.flat_map(|word| (1..=KINDS).map(move |n| word >> (u32::BITS as usize - 2 * n) & 0b11));
-    let mut still = vec![0.0; header.tracks];
-    let (mut moving, mut limits) = (Vec::with_capacity(header.tracks), Vec::with_capacity(header.tracks));
-    let (mut constants, mut ranges) = (source.from(constants)?, source.from(ranges)?);
-    for (track, (to, kind)) in still.iter_mut().zip(kinds).enumerate() {
-        match kind {
-            0 => {}
-            1 => take(&mut constants, 1)?.for_each(|value| *to = value),
-            _ => {
-                moving.push(track as u32);
-                let mut range = take(&mut ranges, 2)?;
-                limits.push(std::array::from_fn(|_| range.next().unwrap_or_default()));
-            }
-        }
+    let FloatMemory { still, moving, ranges, segments: rows, .. } = memory;
+    let [formats, segments, headers, motion, database_row, constants, limits] = source.u32s(0)?.map(|n| n as usize);
+    let motion = Motion::read(source, motion, header.tracks)?;
+    still.resize(header.tracks, 0.0);
+    motion.moving(moving);
+    let constants = words(source.from(constants)?.0).map(f32::from_bits);
+    if !motion.place(constants, still, |to, value| *to = value) {
+        return Err(Error::Truncated);
     }
+    let limits = source.from(limits)?.take(moving.len() * 2 * WORD)?.as_chunks::<{ 2 * WORD }>().0;
+    add(ranges, 0, limits.iter().map(floats));
     if formats < moving.len() {
         return Err(Error::Inconsistent("a segment has fewer formats than there are moving tracks"));
     }
     let samples_at = |data: usize| (data + formats).next_multiple_of(WORD);
     let layout = Layout { segments, firsts: SIZE, headers, database: database_row, samples_at };
-    let timeline = Timeline::read(header, source.0, &layout, database)?;
-    Ok(Parts { still, moving, ranges: by_eights(&limits), formats: Formats::BySegment, timeline })
+    Timeline::read(header, source.0, &layout, database, std::mem::take(rows))
 }
 
-fn by_eights(limits: &[[f32; 2]]) -> Vec<Range<1>> {
-    let eight = |limits: &[[f32; 2]]| {
-        let mut range = Range::default();
-        for (n, [min, extent]) in limits.iter().enumerate() {
-            range.min[0].0[n] = *min;
-            range.extent[0].0[n] = *extent;
+/// Add the least number and the extent of each float from the `n`th on.
+fn add(ranges: &mut Vec<Range<1>>, n: usize, limits: impl Iterator<Item = [f32; 2]>) {
+    for (n, [min, extent]) in (n..).zip(limits) {
+        if n % WIDTH == 0 {
+            ranges.push(Range::default());
         }
-        range
-    };
-    limits.chunks(WIDTH).map(eight).collect()
+        let range = &mut ranges[n / WIDTH];
+        (range.min[0].0[n % WIDTH], range.extent[0].0[n % WIDTH]) = (min, extent);
+    }
 }
 
 /// Take floats from the front.

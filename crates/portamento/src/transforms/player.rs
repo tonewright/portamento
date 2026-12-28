@@ -98,7 +98,7 @@ fn decode_raw(sections: &Sections, packs: &[Pack<3>], stream: &[u8], from: usize
             continue;
         }
         if sections.rotations == Rotations::Whole {
-            out[3] = Eight(pack.at.map(|at| bits::raw::<1>(stream, from + at as usize + 3 * bits::WHOLE as usize)[0]));
+            out[3] = Eight(std::array::from_fn(|n| bits::raw::<1>(stream, pack.spots.first(from, n) + 3 * bits::WHOLE as usize)[0]));
         } else {
             let [x, y, z, _] = *out;
             *out = with_w([x, y, z].map(Lanes::<Baseline>::of));
@@ -163,4 +163,34 @@ fn between_rotations<P: Processor>(from: [Lanes<P>; 4], to: [Lanes<P>; 4], alpha
     let side = dot(from, to);
     let [x, y, z, w] = to;
     between_vectors(from, [x.flipped_by(side), y.flipped_by(side), z.flipped_by(side), w.flipped_by(side)], alpha)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_clip_played_either_way_decodes_each_sample_once() {
+        let clips = clips::clips(clips::MADE);
+        let clip = clips.iter().find(|clip| clip.name == "several segments").unwrap();
+        let clip = Transforms::read(clip.transforms, None).unwrap();
+        let timeline = clip.timeline.as_ref().unwrap();
+        let samples = clip.header().samples;
+        let (prepared, decoded) = (Cell::new(0), Cell::new(0));
+        let mut kept = Kept::<3, u8>::default();
+        let mut play = |quarters: &mut dyn Iterator<Item = usize>| {
+            for quarter in quarters {
+                let span = timeline.at(quarter as f32 / 4.0 / clip.header().rate);
+                kept.load(timeline, 1, &span, |_, _| prepared.set(prepared.get() + 1), |_, _, _| decoded.set(decoded.get() + 1));
+            }
+            (prepared.take(), decoded.take())
+        };
+        let last = (samples - 1) * 4;
+        let segments = timeline.segments.len();
+        assert_eq!(play(&mut (0..=last)), (segments, samples));
+        // Two samples are still at hand.
+        let (_, back) = play(&mut (0..=last).rev());
+        assert!((samples - 2..=samples).contains(&back), "{back} of {samples}");
+    }
 }

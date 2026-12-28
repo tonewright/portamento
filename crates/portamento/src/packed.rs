@@ -6,7 +6,7 @@
 //! The loops here are written out: at this width `array::map` is called rather than inlined.
 
 use crate::bits;
-use crate::lanes::{Eight, Lanes, Processor, WIDTH};
+use crate::lanes::{Eight, Lanes, Processor, Spots, WIDTH};
 
 /// The ranges eight tracks' components were reduced to.
 #[derive(Clone, Copy, Debug)]
@@ -18,10 +18,7 @@ pub(crate) struct Range<const C: usize> {
 /// How eight tracks are packed in one segment.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Pack<const C: usize> {
-    /// The first bit of each in a sample.
-    pub at: [u32; WIDTH],
-    /// The bits of each one's components.
-    pub bits: [u8; WIDTH],
+    pub spots: Spots,
     /// A bit for each whose components are whole floats, outside all ranges.
     pub raw: u8,
     /// One over the largest number each one's bits can hold.
@@ -36,25 +33,15 @@ impl<const C: usize> Default for Range<C> {
 }
 
 impl<const C: usize> Pack<C> {
-    /// Say how eight tracks are packed: one after another from bit `at` on, each in so many `bits` a component, which
-    /// `raw_mark` says are floats. The answer is the first bit after them.
+    /// Say how eight tracks of so many `components` are packed: one after another from bit `at` on, each in so many `bits` a
+    /// component, which `raw_mark` says are whole floats. The answer is the first bit after them.
     #[inline(always)]
-    pub fn set<P: Processor>(&mut self, at: u32, bits: [u8; WIDTH], raw_mark: u8) -> u32 {
-        let places = P::places(at, C as u32, bits, raw_mark);
+    pub fn set<P: Processor>(&mut self, at: u32, components: u32, bits: [u8; WIDTH], raw_mark: u8) -> u32 {
+        let places = P::places(at, components, bits, raw_mark);
         let most = Lanes::<P>::of(places.powers) - Lanes::splat(1.0);
         let scale = (Lanes::splat(1.0) / most).or_where(most.is_zero(), Lanes::splat(0.0));
-        (self.at, self.bits, self.raw, self.scale) = (places.at, places.bits, places.raw, scale.0);
+        (self.spots, self.raw, self.scale) = (places.spots, places.raw, scale.0);
         places.end
-    }
-
-    /// The first bit of each track in a sample whose bits begin at `from`.
-    #[inline(always)]
-    fn first(&self, from: usize) -> [usize; WIDTH] {
-        let mut first = [from; WIDTH];
-        for (first, at) in first.iter_mut().zip(self.at) {
-            *first += at as usize;
-        }
-        first
     }
 
     /// The values from the numbers in the stream, which are parts of a segment's range, which is part of the clip's.
@@ -72,7 +59,7 @@ impl<const C: usize> Pack<C> {
     /// Put in the tracks whose components are whole floats, which unpacking leaves out so that it need not ask.
     pub fn place_raw(&self, stream: &[u8], from: usize, values: &mut [Eight]) {
         for n in (0..WIDTH).filter(|n| self.raw >> n & 1 != 0) {
-            let raw = bits::raw::<C>(stream, from + self.at[n] as usize);
+            let raw = bits::raw::<C>(stream, self.spots.first(from, n));
             for (lanes, value) in values.iter_mut().zip(raw) {
                 lanes.0[n] = value;
             }
@@ -84,7 +71,7 @@ impl Pack<3> {
     /// One sample of the eight, whose bits begin at `from`.
     #[inline(always)]
     pub fn unpack<P: Processor>(&self, clip: &Range<3>, stream: &[u8], from: usize) -> [Lanes<P>; 3] {
-        self.restore(P::three(stream, self.first(from), self.bits), clip)
+        self.restore(P::three(stream, from, &self.spots), clip)
     }
 }
 
@@ -92,6 +79,6 @@ impl Pack<1> {
     /// One sample of the eight, whose bits begin at `from`.
     #[inline(always)]
     pub fn unpack<P: Processor>(&self, clip: &Range<1>, stream: &[u8], from: usize) -> [Lanes<P>; 1] {
-        self.restore([P::one(stream, self.first(from), self.bits)], clip)
+        self.restore([P::one(stream, from, &self.spots)], clip)
     }
 }

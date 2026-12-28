@@ -10,34 +10,35 @@ HoYoverse's version and a database. The figures are nanoseconds for each bone of
 
 | Work | Clips | Portamento | Original, AVX2 | Original, SSE2 | Times faster than AVX2 |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| Play | Wuthering Waves | 1.8 | 12.1 | 13.1 | 6.8 |
-| Play | Zenless Zone Zero | 2.9 | 12.9 | 14.1 | 4.5 |
-| Every sample | Wuthering Waves | 2.5 | 12.2 | 13.2 | 4.9 |
-| Every sample | Zenless Zone Zero | 2.9 | 13.1 | 14.3 | 4.5 |
-| Seek | Wuthering Waves | 5.5 | 12.4 | 13.4 | 2.2 |
-| Seek | Zenless Zone Zero | 6.7 | 13.1 | 14.2 | 1.9 |
-| Open | Wuthering Waves | 19.8 | 18.1 | 19.0 | 0.9 |
-| Open | Zenless Zone Zero | 27.9 | 23.8 | 24.7 | 0.9 |
+| Play | Wuthering Waves | 1.8 | 12.1 | 13.1 | 6.9 |
+| Play | Zenless Zone Zero | 2.8 | 13.0 | 14.3 | 4.7 |
+| Every sample | Wuthering Waves | 2.5 | 12.2 | 13.3 | 4.9 |
+| Every sample | Zenless Zone Zero | 2.8 | 12.6 | 13.9 | 4.6 |
+| Seek | Wuthering Waves | 5.4 | 12.1 | 13.2 | 2.3 |
+| Seek | Zenless Zone Zero | 6.2 | 12.5 | 13.9 | 2.0 |
+| Open | Wuthering Waves | 11.7 | 15.9 | 17.5 | 1.4 |
+| Open | Zenless Zone Zero | 18.5 | 22.4 | 23.1 | 1.2 |
 
 | Work | What it includes |
 | :--- | :--- |
 | Play | sixty poses a second, in order. The clips of Wuthering Waves have thirty samples a second, so every other pose falls between two; those of Zenless Zone Zero have sixty |
 | Every sample | each sample once, in order |
 | Seek | as many poses as *play*, at scattered times |
-| Open | reading the headers, and one pose |
+| Open | reading the headers, and one pose, for one clip after another |
 
 **The poses have the same bits** for every clip that both read, 26.7 million values of transforms and 0.4 million of curves at
 eight times in each clip, but for the curves of five clips that [the original misreads](DESIGN.md#exactness). A few clips
 of ACL 1 are read by neither.
 
-**Opening takes 10 to 17% longer than the original's.** Portamento checks that every sample lies inside the buffer, and
-works out what the original does again for each pose. The first pose or two after it make up for it.
+**Opening uses the memory of the last clip**, as the original does with its context. A clip that is opened with memory of
+its own, by plain `read`, takes a quarter to a half longer, which is about as long as the original takes.
 
 **How it was measured:**
 
 - One Intel Core i9-13900KF with Windows 11, in ordinary use, with the clips in memory. Each program ran on the same fast
   core at high priority, and the programs took turns.
-- Each figure is the median of seven turns, and a turn the least of three passes over all the clips.
+- Each figure is the median of seven turns, and a turn the least of three passes over all the clips, or of forty for
+  *open*.
 - Portamento was built with Rust 1.95, and picks AVX2 by itself. The original is ACL 2.1.0 with HoYoverse's changes and
   RTM 2.3.1, with its default settings, built by Visual Studio 2022 with `/O2 /Ob3`, once with `/arch:AVX2` and once
   without. Its clips' versions were left open, as one program had to read both games.

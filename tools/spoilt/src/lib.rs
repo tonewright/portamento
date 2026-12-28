@@ -14,7 +14,7 @@ pub const READERS: [(&str, Reader); 2] = [("clip", clip), ("split", split)];
 
 /// The bytes as one buffer of tracks.
 pub fn clip(bytes: &[u8]) -> bool {
-    Header::verify(bytes);
+    portamento::is_intact(bytes);
     both(bytes, None)
 }
 
@@ -24,7 +24,7 @@ pub fn split(bytes: &[u8]) -> bool {
     let [first, second] = [0, 4].map(|at| u32::from_le_bytes([sizes[at], sizes[at + 1], sizes[at + 2], sizes[at + 3]]) as usize);
     let (tracks, rest) = rest.split_at(first % (rest.len() + 1));
     let (database, bulk) = rest.split_at(second % (rest.len() + 1));
-    Database::verify(database);
+    portamento::is_intact(database);
     let (medium, lowest) = bulk.split_at(bulk.len() / 2);
     let kinds = [Bulk::Inline, Bulk::Joined(bulk), Bulk::Apart { medium: Some(medium), lowest: None }, Bulk::Apart { medium: None, lowest: Some(lowest) }];
     kinds.map(|bulk| Database::read(database, bulk).is_ok_and(|database| both(tracks, Some(&database)))).contains(&true)

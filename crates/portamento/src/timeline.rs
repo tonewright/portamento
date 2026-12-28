@@ -88,9 +88,9 @@ impl<'a> Timeline<'a> {
         bytes: &'a [u8],
         layout: &Layout<impl Fn(usize) -> usize>,
         database: Option<&Database<'a>>,
+        mut segments: Vec<Segment>,
     ) -> Result<Self, Error> {
         let source = Bytes(bytes);
-        let samples = header.samples as u32;
         let has_database = header.has_database();
         let stripped = has_database || header.flags.is_stripped();
         let database = match (has_database, database) {
@@ -108,8 +108,10 @@ impl<'a> Timeline<'a> {
         let headers = source.rows(layout.headers, layout.segments, size)?;
         let firsts = if layout.segments > 1 { source.rows(layout.firsts, layout.segments, WORD)? } else { &[0; WORD] };
 
-        let mut segments: Vec<Segment> = Vec::with_capacity(layout.segments);
-        for (n, (row, first)) in headers.chunks_exact(size).zip(firsts.chunks_exact(WORD)).enumerate() {
+        let mut tiers = database.map(|(database, clip)| database.tiers(clip));
+        segments.clear();
+        segments.reserve(layout.segments);
+        for (row, first) in headers.chunks_exact(size).zip(firsts.chunks_exact(WORD)) {
             let [pose_bits, rotation_bits, translation_bits, data] = Bytes(row).u32s(0)?;
             let first = Bytes(first).u32(0)?;
             let data = data as usize;
@@ -123,39 +125,23 @@ impl<'a> Timeline<'a> {
                 data,
                 stream: (layout.samples_at)(data),
                 kept: if stripped { Bytes(row).u32(SEGMENT_ROW)? } else { 0 },
-                tiers: database.map_or_else(Default::default, |(database, clip)| database.tiers(clip, n as u32)),
+                tiers: tiers.as_mut().and_then(Iterator::next).unwrap_or_default(),
             });
         }
         let bulk = database.map_or([&[] as &[u8]; 2], |(database, _)| database.bulk);
-        let timeline = Self {
-            id: next_id(),
-            bytes,
-            bulk,
-            samples,
-            rate: header.rate,
-            duration: header.duration(),
-            wraps: header.wraps(),
-            stripped,
-            segments,
-        };
-        timeline.check()?;
-        Ok(timeline)
+        Self::new(header, bytes, bulk, stripped, segments)
     }
 
     /// One segment without a header, as the simplest tracks have.
-    pub fn plain(header: &Header, bytes: &'a [u8], stream: usize, pose_bits: u32) -> Result<Self, Error> {
-        let segment = Segment { first: 0, pose_bits, starts: [0; 2], data: 0, stream, kept: 0, tiers: Default::default() };
-        let timeline = Self {
-            id: next_id(),
-            bytes,
-            bulk: [&[]; 2],
-            samples: header.samples as u32,
-            rate: header.rate,
-            duration: header.duration(),
-            wraps: header.wraps(),
-            stripped: false,
-            segments: vec![segment],
-        };
+    pub fn plain(header: &Header, bytes: &'a [u8], stream: usize, pose_bits: u32, mut segments: Vec<Segment>) -> Result<Self, Error> {
+        segments.clear();
+        segments.push(Segment { first: 0, pose_bits, starts: [0; 2], data: 0, stream, kept: 0, tiers: Default::default() });
+        Self::new(header, bytes, [&[]; 2], false, segments)
+    }
+
+    fn new(header: &Header, bytes: &'a [u8], bulk: [&'a [u8]; 2], stripped: bool, segments: Vec<Segment>) -> Result<Self, Error> {
+        let (samples, rate, duration, wraps) = (header.samples as u32, header.rate, header.duration(), header.wraps());
+        let timeline = Self { id: next_id(), bytes, bulk, samples, rate, duration, wraps, stripped, segments };
         timeline.check()?;
         Ok(timeline)
     }

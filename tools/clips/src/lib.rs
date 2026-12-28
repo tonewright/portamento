@@ -27,14 +27,9 @@ pub struct Clip<'a> {
     pub bulk: &'a [u8],
 }
 
-/// The original's poses of one clip.
-#[derive(Clone, Debug)]
-pub struct Poses {
-    /// How many floats the transforms of a pose are: ten for each, the rotation, the translation and the scale.
-    pub transforms: usize,
-    /// For each pose, its time in seconds, the transforms' floats and then the values of the float tracks.
-    pub rows: Vec<Vec<f32>>,
-}
+/// The original's poses of one clip. Each is its time in seconds, ten floats for each transform (the rotation, the
+/// translation and the scale), and then the values of the float tracks.
+pub type Poses = Vec<Vec<f32>>;
 
 /// The clips of a pack.
 ///
@@ -42,6 +37,7 @@ pub struct Poses {
 ///
 /// If `bytes` is not a whole pack.
 pub fn clips(bytes: &[u8]) -> Vec<Clip<'_>> {
+    assert!(bytes.starts_with(b"PACK"), "not a pack of clips");
     let mut at = 8;
     (0..number(bytes, 4))
         .map(|_| {
@@ -78,7 +74,7 @@ pub fn poses(bytes: &[u8]) -> impl Iterator<Item = Poses> + '_ {
             at += size;
             row
         };
-        Some(Poses { transforms, rows: (0..count).map(row).collect() })
+        Some((0..count).map(row).collect())
     })
 }
 

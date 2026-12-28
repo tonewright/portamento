@@ -40,6 +40,10 @@ order are as right, and slower.
 program can keep a clip and its player side by side, and a thread that goes through thousands of clips needs one player,
 whose memory is used again.
 
+**Memory can be used again.** Opening a clip fills four or five small tables, and finding room for them takes a quarter to
+a third of the time. A program that opens many clips in turn can pass each one the memory of the last, with `read_in`
+and `into_memory`. That memory is a type of its own, as a clip borrows its bytes, and the next clip's are others.
+
 **You own the pose.** `pose` writes to the slice you pass. A slice of the wrong length is a mistake in the program, not in
 a file, so it panics.
 
@@ -47,7 +51,7 @@ a file, so it panics.
 of bones and a row of numbers have nothing to share beyond that, so there is no trait over both.
 
 **A damaged clip may give a wrong pose.** Reading checks what keeps decoding inside the buffers and its memory in
-proportion to them, not every byte. `Header::verify` finds a changed byte, but has to read them all.
+proportion to them, not every byte. `is_intact` finds a changed byte, but has to read them all.
 
 ## Speed
 

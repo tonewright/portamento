@@ -3,6 +3,8 @@
 
 //! The packed stream: big-endian, with no padding between values.
 
+use crate::bytes::first;
+
 /// The most bits a packed component has. A wider one is a whole float.
 pub(crate) const MOST: u32 = 23;
 
@@ -13,22 +15,7 @@ pub(crate) const WHOLE: u32 = 32;
 #[inline(always)]
 fn window(stream: &[u8], bit: usize) -> u64 {
     let byte = bit / 8;
-    let word = match stream.get(byte..).and_then(|rest| rest.first_chunk::<8>()) {
-        Some(word) => u64::from_be_bytes(*word),
-        None => u64::from_be_bytes(tail(stream, byte)),
-    };
-    word << (bit % 8)
-}
-
-/// The stream's bytes from `byte` on, with zeros past its end.
-#[cold]
-#[inline(never)]
-pub(crate) fn tail<const N: usize>(stream: &[u8], byte: usize) -> [u8; N] {
-    let mut bytes = [0; N];
-    let rest = stream.get(byte..).unwrap_or_default();
-    let have = rest.len().min(N);
-    bytes[..have].copy_from_slice(&rest[..have]);
-    bytes
+    u64::from_be_bytes(first(stream.get(byte..).unwrap_or_default())) << (bit % 8)
 }
 
 /// The high `bits` of a window, for any count up to 63. Shifting twice keeps a count of zero from overflowing.
@@ -54,10 +41,6 @@ pub(crate) fn packed<const C: usize>(stream: &[u8], bit: usize, bits: u32) -> [i
 #[inline(always)]
 pub(crate) fn raw<const C: usize>(stream: &[u8], bit: usize) -> [f32; C] {
     let byte = bit / 8;
-    let bytes = match stream.get(byte..).and_then(|rest| rest.first_chunk()) {
-        Some(bytes) => *bytes,
-        None => tail(stream, byte),
-    };
-    let floats = u128::from_be_bytes(bytes) << (bit % 8);
+    let floats = u128::from_be_bytes(first(stream.get(byte..).unwrap_or_default())) << (bit % 8);
     std::array::from_fn(|n| f32::from_bits((floats >> (96 - n * WHOLE as usize)) as u32))
 }

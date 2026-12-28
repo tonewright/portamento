@@ -58,20 +58,41 @@ pub(crate) fn words(bytes: &[u8]) -> impl ExactSizeIterator<Item = u32> + '_ {
     bytes.as_chunks::<WORD>().0.iter().map(|word| u32::from_le_bytes(*word))
 }
 
+/// As many floats as the bytes hold.
+#[inline(always)]
+pub(crate) fn floats<const BYTES: usize, const N: usize>(bytes: &[u8; BYTES]) -> [f32; N] {
+    let words = bytes.as_chunks::<WORD>().0;
+    std::array::from_fn(|n| f32::from_le_bytes(words[n]))
+}
+
+/// The first `N` bytes, with zeros after them where there are fewer.
+#[inline(always)]
+pub(crate) fn first<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    match bytes.first_chunk() {
+        Some(bytes) => *bytes,
+        None => padded(bytes),
+    }
+}
+
+/// Fewer than `N` bytes, with zeros after them.
+#[inline]
+pub(crate) fn padded<const N: usize>(bytes: &[u8]) -> [u8; N] {
+    let mut all = [0; N];
+    all[..bytes.len()].copy_from_slice(bytes);
+    all
+}
+
 /// Up to four floats, with zeros after them.
 #[inline(always)]
 pub(crate) fn row(bytes: &[u8]) -> [f32; 4] {
-    let mut padded = [0; 4 * WORD];
-    let bytes = bytes.first_chunk().unwrap_or_else(|| {
-        padded[..bytes.len()].copy_from_slice(bytes);
-        &padded
-    });
-    let words = bytes.as_chunks::<WORD>().0;
-    [0, 1, 2, 3].map(|n| f32::from_le_bytes(words[n]))
+    floats(&first::<{ 4 * WORD }>(bytes))
 }
 
-/// Whether the hash that begins a buffer is that of its content. It is FNV-1a.
-pub(crate) fn is_intact(bytes: &[u8]) -> bool {
+/// Whether a buffer of tracks, or a database, is as it was written: whether the hash that `bytes` begin with is that of the
+/// rest. Reading does not check it, as that takes longer than decoding a pose does. Samples kept in other buffers are not
+/// covered.
+pub fn is_intact(bytes: &[u8]) -> bool {
+    // It is FNV-1a.
     const START: u32 = 0x811c_9dc5;
     const PRIME: u32 = 0x0100_0193;
     let Ok([size, hash]) = Bytes(bytes).u32s(0) else { return false };

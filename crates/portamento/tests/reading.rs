@@ -4,7 +4,7 @@
 //! What a caller can rely on when it opens a buffer and asks for poses.
 
 use clips::{Clip, MADE};
-use portamento::{Bulk, Database, DatabaseHeader, Error, FloatPlayer, Floats, Header, Kind, Transform, TransformPlayer, Transforms};
+use portamento::{is_intact, Bulk, Database, DatabaseHeader, Error, FloatPlayer, Floats, Header, Kind, Transform, TransformPlayer, Transforms};
 
 fn clip(name: &str) -> Clip<'static> {
     clips::clips(MADE).into_iter().find(|clip| clip.name == name).unwrap()
@@ -43,14 +43,14 @@ fn a_header_says_what_a_buffer_holds_before_it_is_read() {
 #[test]
 fn a_changed_byte_is_found_by_the_hash() {
     let mut bytes = clip("one segment").transforms.to_vec();
-    assert!(Header::verify(&bytes));
+    assert!(is_intact(&bytes));
     *bytes.last_mut().unwrap() ^= 1;
-    assert!(!Header::verify(&bytes));
+    assert!(!is_intact(&bytes));
 
     let mut database = clip("split, samples apart").database.to_vec();
-    assert!(Database::verify(&database));
+    assert!(is_intact(&database));
     database[40] ^= 1;
-    assert!(!Database::verify(&database));
+    assert!(!is_intact(&database));
 }
 
 #[test]
@@ -82,6 +82,25 @@ fn scales_counted_in_a_clip_that_has_none_take_no_memory() {
 }
 
 #[test]
+fn a_track_moves_or_is_constant_and_there_is_none_past_the_last() {
+    for name in ["one segment", "split, samples apart"] {
+        let clip = clip(name);
+        let header = Header::read(clip.transforms).unwrap();
+        // Offsets count from the end of the header, and that of the kinds is the eleventh word after it.
+        let at = 32 + u32::from_le_bytes(clip.transforms[72..76].try_into().unwrap()) as usize;
+        let database = (!clip.database.is_empty()).then(|| apart(&clip, [true, true]));
+        let refused = |byte: usize, bits: u8| {
+            let mut bytes = clip.transforms.to_vec();
+            bytes[byte] |= bits;
+            matches!(Transforms::read(&bytes, database.as_ref()), Err(Error::Inconsistent(_)))
+        };
+        // Sixteen tracks to a word, of which the lowest byte has the last four.
+        assert!(refused(at, 0b1100_0000));
+        assert!(!header.tracks.is_multiple_of(16) && refused(at + header.tracks / 16 * 4, 1));
+    }
+}
+
+#[test]
 fn a_split_clip_needs_the_database_it_was_split_into() {
     let split = clip("split, samples apart");
     assert!(matches!(Transforms::read(split.transforms, None), Err(Error::NeedsDatabase)));
@@ -110,6 +129,22 @@ fn chunks_that_name_the_same_segments_again_and_again_take_no_memory() {
     let size = (database.len() as u32).to_le_bytes();
     database[..4].copy_from_slice(&size);
     assert!(matches!(Database::read(&database, Bulk::Joined(split.bulk)), Err(Error::Inconsistent(_))));
+}
+
+#[test]
+fn a_row_of_no_segment_hides_none_after_it() {
+    let split = clip("split, samples apart");
+    let samples = Header::read(split.transforms).unwrap().samples;
+    // The very last sample is never split off.
+    let last = |bulk: &[u8]| {
+        let database = Database::read(split.database, Bulk::Joined(bulk)).unwrap();
+        poses(&Transforms::read(split.transforms, Some(&database)).unwrap()).split_off(samples - 4)
+    };
+    let mut bulk = split.bulk.to_vec();
+    // Three words begin a chunk, and the last of a row's five says which segment it is of. This clip's rows are after the four
+    // of another.
+    bulk[(3 + 4 * 5 + 4) * 4] += 1;
+    assert_eq!(last(&bulk), last(split.bulk));
 }
 
 #[test]

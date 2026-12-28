@@ -20,8 +20,10 @@ Before you change something:
 | `timeline` | the samples around a time, and where their bits are |
 | `header`, `database` | what a buffer says of itself, and samples that were split off |
 | `packed` | eight tracks of packed values |
+| `motion` | which tracks are at rest, constant or moving |
 | `lanes` | eight floats at a time, and how each kind of processor adds them and takes them out of the stream |
-| `bits`, `bytes`, `error` | reading a stream of bits, reading a file's numbers, and why a file is refused |
+| `bytes`, `error` | reading a file's numbers, and why a file is refused |
+| `bits`, `version` | reading a stream of bits, and what each version of the format does differently |
 
 | Tool | What it is |
 | :--- | :--- |

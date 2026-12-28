@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 stringwright
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use crate::bytes::{is_intact, Bytes, SEAL, WORD};
+use crate::bytes::{Bytes, SEAL, WORD};
 use crate::{Error, Version};
 
 /// Samples that were split from their tracks, least important first, so a game can load them later or never.
@@ -87,7 +87,10 @@ impl Fields {
         if tag != DatabaseHeader::TAG {
             return Err(Error::Tag(tag));
         }
-        let (version, is_inline) = (Version::known(version as u16)?, version >> 16 & 1 != 0);
+        let (version, is_inline) = (Version(version as u16), version >> 16 & 1 != 0);
+        if !version.is_known() {
+            return Err(Error::Version(version));
+        }
         Ok(Self {
             header: DatabaseHeader { size: size as usize, version, is_inline, medium: medium as usize, lowest: lowest as usize },
             chunks: [medium_chunks, lowest_chunks],
@@ -180,18 +183,20 @@ impl<'a> Database<'a> {
         Ok(Self { clips, segments: rows, bulk: bulk.map(Option::unwrap_or_default) })
     }
 
-    /// Whether the hash of the buffer that `bytes` begins with is that of its content. Samples kept in other buffers are not
-    /// covered.
-    pub fn verify(bytes: &[u8]) -> bool {
-        is_intact(bytes)
-    }
-
     pub(crate) fn holds(&self, clip: u32, hash: u32) -> bool {
         self.clips.binary_search(&(clip, hash)).is_ok()
     }
 
-    pub(crate) fn tiers(&self, clip: u32, segment: u32) -> [Tier; 2] {
-        let row = clip.wrapping_add(Self::CLIP).wrapping_add(segment.wrapping_mul(Self::SEGMENT));
-        self.segments.binary_search_by_key(&row, |s| s.0).map_or_else(|_| Default::default(), |n| self.segments[n].1)
+    /// What the tiers hold of each segment of a buffer, one after another.
+    pub(crate) fn tiers(&self, clip: u32) -> impl Iterator<Item = [Tier; 2]> + '_ {
+        let mut row = clip.wrapping_add(Self::CLIP);
+        // The rows are in order, so only the first has to be looked for.
+        let mut rows = self.segments[self.segments.partition_point(|segment| segment.0 < row)..].iter().peekable();
+        std::iter::from_fn(move || {
+            while rows.next_if(|segment| segment.0 < row).is_some() {}
+            let tiers = rows.next_if(|segment| segment.0 == row).map_or_else(Default::default, |segment| segment.1);
+            row = row.wrapping_add(Self::SEGMENT);
+            Some(tiers)
+        })
     }
 }

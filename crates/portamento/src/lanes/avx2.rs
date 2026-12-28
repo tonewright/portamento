@@ -4,8 +4,9 @@
 //! AVX2: eight floats in one register, a shift of its own for each, and any bytes to any place.
 #![allow(unsafe_code)]
 
-use super::{Baseline, Eight, Places, Processor, Work, WIDTH};
-use crate::bits::{tail, MOST};
+use super::{Baseline, Eight, Places, Processor, Spots, Work, WIDTH};
+use crate::bits::MOST;
+use crate::bytes::padded;
 use std::arch::x86_64::*;
 
 /// `lanes` keeps it to itself, and names it as the processor of a [`Work`] in [`Avx2::run`] alone, so its methods run where
@@ -42,7 +43,7 @@ struct Moves {
     before: [u8; 16],
 }
 
-/// One for each number of bits a component, times eight, and the bits before the first one in its byte.
+/// One for each [form](Spots::form).
 static MOVES: [Moves; 256] = {
     // A byte with its high bit set is moved nowhere, and leaves a zero.
     let mut all = [Moves { bytes: [0x80; 16], before: [0; 16] }; 256];
@@ -79,39 +80,29 @@ fn store(v: __m256) -> Eight {
 }
 
 #[inline(always)]
-fn unaligned(bytes: &[u8; 16]) -> __m128i {
-    // SAFETY: the reference is to 16 bytes, which can lie anywhere.
-    unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) }
-}
-
-/// The stream's 16 bytes from `at` on, with zeros past its end.
-#[inline(always)]
-fn sixteen(stream: &[u8], at: usize) -> __m128i {
-    // One comparison, where a slice's own methods take two.
-    if at < stream.len().saturating_sub(15) {
-        // SAFETY: at least 16 bytes follow `at`.
-        unsafe { _mm_loadu_si128(stream.as_ptr().add(at).cast()) }
-    } else {
-        unaligned(&tail(stream, at))
-    }
-}
-
-#[inline(always)]
 fn both(low: &[u8; 16], high: &[u8; 16]) -> __m256i {
     // SAFETY: the references are to 16 bytes each, which can lie anywhere, and the processor has AVX2.
     unsafe { _mm256_loadu2_m128i(high.as_ptr().cast(), low.as_ptr().cast()) }
 }
 
-/// The three components of two tracks, each in the high bits of a lane of its own.
+/// The bytes that eight packed values are taken from together. Even the last of eight that are four whole floats each begins
+/// before byte [`FARTHEST`].
+const WINDOW: usize = FARTHEST + 16;
+const FARTHEST: usize = 128;
+
+/// A one in each of eight bytes.
+const EACH: u64 = 0x0101_0101_0101_0101;
+
+/// The three components of two tracks, each in the high bits of a lane of its own. Each track has a byte that says where in
+/// the window it begins, and one that says which [`MOVES`] are its own.
 #[inline(always)]
-fn aligned(stream: &[u8], ([first, second], bits): ([usize; 2], [u8; 2])) -> __m256 {
-    // There are never as many as 32 bits, but the compiler needs to see that the place is inside.
-    let low = &MOVES[usize::from(bits[0] % 32) * 8 + first % 8];
-    let high = &MOVES[usize::from(bits[1] % 32) * 8 + second % 8];
+fn aligned(window: &[u8; WINDOW], after: u64, forms: u64, track: usize) -> __m256 {
+    let sixteen = |n: usize| window[(after >> (n * 8)) as usize % FARTHEST..].first_chunk().unwrap_or(&[0; 16]);
+    let moves = |n: usize| &MOVES[usize::from((forms >> (n * 8)) as u8)];
+    let (low, high) = (moves(track), moves(track + 4));
     // SAFETY: the processor has AVX2.
     unsafe {
-        let stream = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(sixteen(stream, first / 8)), sixteen(stream, second / 8));
-        let bytes = _mm256_shuffle_epi8(stream, both(&low.bytes, &high.bytes));
+        let bytes = _mm256_shuffle_epi8(both(sixteen(track), sixteen(track + 4)), both(&low.bytes, &high.bytes));
         _mm256_castsi256_ps(_mm256_sllv_epi32(bytes, both(&low.before, &high.before)))
     }
 }
@@ -178,22 +169,41 @@ impl Processor for Avx2 {
     }
 
     #[inline(always)]
+    fn components(vectors: [[f32; 4]; WIDTH]) -> [Eight; 4] {
+        Baseline::components(vectors)
+    }
+
+    #[inline(always)]
     fn places(at: u32, components: u32, bits: [u8; WIDTH], raw_mark: u8) -> Places {
         Baseline::places(at, components, bits, raw_mark)
     }
 
     #[inline(always)]
-    fn one(stream: &[u8], first: [usize; WIDTH], bits: [u8; WIDTH]) -> Eight {
-        Baseline::one(stream, first, bits)
+    fn from_ints(ints: [i32; WIDTH]) -> Eight {
+        Baseline::from_ints(ints)
     }
 
     #[inline(always)]
-    fn three(stream: &[u8], first: [usize; WIDTH], bits: [u8; WIDTH]) -> [Eight; 3] {
+    fn three(stream: &[u8], from: usize, spots: &Spots) -> [Eight; 3] {
+        let start = from / 8 + spots.byte as usize;
+        let past_the_end;
+        let rest = stream.get(start..).unwrap_or_default();
+        let window = match rest.first_chunk() {
+            Some(window) => window,
+            None => {
+                past_the_end = padded(rest);
+                &past_the_end
+            }
+        };
+        // A sample can begin inside a byte, which moves every track by as many bits, and some of them into the next byte.
+        let (after, form) = (u64::from_le_bytes(spots.after), u64::from_le_bytes(spots.form));
+        let before = (form & (7 * EACH)) + (from % 8) as u64 * EACH;
+        let (after, forms) = (after + (before >> 3 & EACH), form & !(7 * EACH) | before & (7 * EACH));
+        // Each half has four tracks, so that turning rows to columns inside the halves gives them in order.
+        let (a, b) = (aligned(window, after, forms, 0), aligned(window, after, forms, 1));
+        let (c, d) = (aligned(window, after, forms, 2), aligned(window, after, forms, 3));
         // SAFETY: the processor has AVX2.
         unsafe {
-            let pair = [0, 1, 2, 3].map(|n| ([first[n], first[n + 4]], [bits[n], bits[n + 4]]));
-            let (a, b) = (aligned(stream, pair[0]), aligned(stream, pair[1]));
-            let (c, d) = (aligned(stream, pair[2]), aligned(stream, pair[3]));
             let (ab, cd) = (_mm256_unpacklo_ps(a, b), _mm256_unpacklo_ps(c, d));
             let (ab_high, cd_high) = (_mm256_unpackhi_ps(a, b), _mm256_unpackhi_ps(c, d));
             let components = [
@@ -202,9 +212,9 @@ impl Processor for Avx2 {
                 _mm256_shuffle_ps::<0b01_00_01_00>(ab_high, cd_high),
             ];
             // A shift by all 32 bits leaves nothing, as it should where there are none.
-            let bits = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(i64::from_le_bytes(bits)));
-            let after = _mm256_sub_epi32(_mm256_set1_epi32(32), bits);
-            let numbers = [0, 1, 2].map(|n| _mm256_srlv_epi32(_mm256_castps_si256(components[n]), after));
+            let bits = _mm256_srli_epi32::<3>(_mm256_cvtepu8_epi32(_mm_cvtsi64_si128(form as i64)));
+            let unused = _mm256_sub_epi32(_mm256_set1_epi32(32), bits);
+            let numbers = [0, 1, 2].map(|n| _mm256_srlv_epi32(_mm256_castps_si256(components[n]), unused));
             [
                 store(_mm256_cvtepi32_ps(numbers[0])),
                 store(_mm256_cvtepi32_ps(numbers[1])),

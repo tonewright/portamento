@@ -3,8 +3,7 @@
 
 //! Every kind of processor gives the bits plain arithmetic does.
 
-use super::{portable::Portable, Eight, Processor, WIDTH};
-use crate::bits::MOST;
+use super::{portable::Portable, Eight, Processor, Spots, WIDTH};
 
 /// Numbers that look random and are the same every time.
 struct Numbers(u64);
@@ -51,7 +50,8 @@ fn matches_plain_arithmetic<P: Processor>() {
             assert_eq!(bits_of(ours(a, b)), bits_of(plain(a, b)), "{n} of {a:?} and {b:?}");
         }
         assert_eq!(bits_of(P::sqrt(a)), bits_of(Portable::sqrt(a)));
-        assert_eq!(P::transposed([a, b, c, d]), Portable::transposed([a, b, c, d]));
+        let vectors = P::transposed([a, b, c, d]);
+        assert_eq!(vectors, Portable::transposed([a, b, c, d]));
 
         // Any byte can be named by a file. The places add up past 32 bits at the end.
         let named = std::array::from_fn(|_| numbers.below(256) as u8 % if numbers.below(2) == 0 { 34 } else { 255 });
@@ -62,10 +62,10 @@ fn matches_plain_arithmetic<P: Processor>() {
         }
 
         // Some begin inside the stream's last bytes, and some past them.
-        let first = std::array::from_fn(|_| numbers.below(stream.len() as u32 * 8 + 100) as usize);
-        let bits = std::array::from_fn(|_| numbers.below(MOST + 1) as u8);
-        assert_eq!(P::one(&stream, first, bits), Portable::one(&stream, first, bits));
-        assert_eq!(P::three(&stream, first, bits), Portable::three(&stream, first, bits));
+        let from = numbers.below(stream.len() as u32 * 8 + 100) as usize;
+        let spots = Portable::places(numbers.below(500), 3, named, 32).spots;
+        assert_eq!(P::one(&stream, from, &spots), Portable::one(&stream, from, &spots));
+        assert_eq!(P::three(&stream, from, &spots), Portable::three(&stream, from, &spots));
     }
 }
 
@@ -85,7 +85,9 @@ fn avx2_matches_plain_arithmetic() {
 #[test]
 fn values_are_big_endian_with_no_padding_and_zeros_past_the_end() {
     let stream = [0b1010_1100, 0b0101_0011, 0b1111_0000];
-    let [x, y, z] = Portable::three(&stream, [0, 3, 16, 0, 0, 0, 0, 0], [4, 5, 7, 0, 0, 0, 0, 0]);
+    let form = |bits: u8, before: u8| bits * 8 + before;
+    let spots = Spots { byte: 0, after: [0, 0, 2, 0, 0, 0, 0, 0], form: [form(4, 0), form(5, 3), form(7, 0), 0, 0, 0, 0, 0] };
+    let [x, y, z] = Portable::three(&stream, 0, &spots);
     let track = |n: usize| [x.0[n], y.0[n], z.0[n]];
     assert_eq!([track(0), track(1), track(2), track(3)], [[10.0, 12.0, 5.0], [12.0, 10.0, 15.0], [120.0, 0.0, 0.0], [0.0; 3]]);
 }

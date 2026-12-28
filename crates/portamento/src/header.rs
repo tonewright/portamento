@@ -1,11 +1,8 @@
 // SPDX-FileCopyrightText: 2026 stringwright
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-use std::fmt;
-
-use crate::bits;
-use crate::bytes::{is_intact, Bytes};
-use crate::Error;
+use crate::bytes::Bytes;
+use crate::{Error, Kind, Version};
 
 /// What a buffer of compressed tracks says of itself.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,82 +25,8 @@ pub struct Header {
     pub(crate) flags: Flags,
 }
 
-/// A version of the format. It prints as the version of ACL it belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Version(pub(crate) u16);
-
-/// What a track is made of.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Kind {
-    /// A rotation, a translation and a scale.
-    Transform,
-    /// This many floats, one to four.
-    Floats(u8),
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Flags(pub u32);
-
-impl fmt::Display for Kind {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match self {
-            Self::Transform => f.write_str("transforms"),
-            Self::Floats(width) => write!(f, "tracks of {width} floats"),
-        }
-    }
-}
-
-impl fmt::Display for Version {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let name = match self.0 {
-            3 => "ACL 1.1",
-            4 => "ACL 1.2",
-            5 => "ACL 1.3",
-            7 => "ACL 2.0",
-            8..=10 => "ACL 2.1",
-            11..=13 => "ACL 2.2",
-            100 => "HoYoverse's ACL 2.1",
-            other => return write!(f, "version {other} of ACL's format"),
-        };
-        f.write_str(name)
-    }
-}
-
-impl Version {
-    const V2_0: Self = Self(7);
-    /// The first with more numbers of bits to choose from, and with 31 to mark a whole float.
-    const MORE_BITS: Self = Self(9);
-    /// The last whose layout is known here.
-    const V2_1: Self = Self(10);
-    /// HoYoverse's own, whose floats can be split into a database.
-    pub(crate) const HOYO: Self = Self(100);
-
-    /// The number the format gives it.
-    pub fn number(self) -> u16 {
-        self.0
-    }
-
-    /// The version of a number, if its layout is known here.
-    pub(crate) fn known(number: u16) -> Result<Self, Error> {
-        let version = Self(number);
-        if (Self::V2_0..=Self::V2_1).contains(&version) || version == Self::HOYO { Ok(version) } else { Err(Error::Version(version)) }
-    }
-
-    /// The number of bits that marks a transform's component as a whole float.
-    pub(crate) fn raw_mark(self) -> u8 {
-        if self >= Self::MORE_BITS && self != Self::HOYO { 31 } else { bits::WHOLE as u8 }
-    }
-
-    /// The bits of each rate a track of floats can name.
-    pub(crate) fn rates(self) -> &'static [u8] {
-        const FIRST: [u8; 19] = [0, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 32];
-        const SINCE: [u8; 25] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 32];
-        // The original takes the later ones for version 8 too. Its clips say otherwise: only the first add up to the size of
-        // a sample that they state.
-        if self < Self::MORE_BITS { &FIRST } else { &SINCE }
-    }
-}
 
 impl Flags {
     fn bit(self, n: u32) -> bool {
@@ -163,12 +86,13 @@ impl Header {
     pub fn read(bytes: &[u8]) -> Result<Self, Error> {
         let [size, hash, tag, version, tracks, samples, rate, flags] = Bytes(bytes).u32s(0)?;
         let [low, high, _algorithm, kind] = version.to_le_bytes();
-        let version = u16::from_le_bytes([low, high]);
-        let version = match tag {
-            Self::TAG => Version::known(version)?,
-            Self::TAG_1 => return Err(Error::Version(Version(version))),
-            _ => return Err(Error::Tag(tag)),
-        };
+        if tag != Self::TAG && tag != Self::TAG_1 {
+            return Err(Error::Tag(tag));
+        }
+        let version = Version(u16::from_le_bytes([low, high]));
+        if tag == Self::TAG_1 || !version.is_known() {
+            return Err(Error::Version(version));
+        }
         let kind = match kind {
             0..=3 => Kind::Floats(kind + 1),
             // A vector of four, which is stored as four floats are.
@@ -183,12 +107,6 @@ impl Header {
             return Err(Error::Inconsistent("the sample rate is not a number of samples a second"));
         }
         Ok(header)
-    }
-
-    /// Whether the hash of the buffer that `bytes` begins with is that of its content. Reading tracks does not check it, as
-    /// that takes longer than decoding a pose does.
-    pub fn verify(bytes: &[u8]) -> bool {
-        is_intact(bytes)
     }
 
     /// The seconds from the first sample to the last, or back to the first where the tracks [wrap](Self::wraps).
