@@ -21,6 +21,12 @@ macro_rules! bitwise {
 }
 bitwise!(and |a, b| a & b, xor |a, b| a ^ b, and_not |a, b| a & !b);
 
+/// All the bits of each lane that is equal.
+#[inline(always)]
+pub fn equal(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    from_fn(|n| f32::from_bits(if a[n] == b[n] { u32::MAX } else { 0 }))
+}
+
 #[inline(always)]
 pub fn sqrt(a: [f32; 4]) -> [f32; 4] {
     a.map(f32::sqrt)

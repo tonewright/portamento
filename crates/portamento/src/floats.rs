@@ -90,12 +90,10 @@ impl<'a> Floats<'a> {
         };
         let mut at = 0;
         for (out, named) in out.iter_mut().zip(named[..self.moving.len()].chunks(4)) {
-            let mut pack = Pack::default();
-            for (n, named) in named.iter().enumerate() {
-                let bits = rates.map_or(*named, |rates| rates[usize::from(*named)]);
-                at += pack.set(n, at, bits, bits::WHOLE as u8);
-            }
-            *out = pack;
+            let bits = std::array::from_fn(|n| {
+                named.get(n).map_or(0, |named| rates.map_or(*named, |rates| rates[usize::from(*named)]))
+            });
+            at += out.set(at, bits, bits::WHOLE as u8);
         }
     }
 }

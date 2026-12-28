@@ -7,8 +7,8 @@ use crate::Error;
 /// One database can serve many buffers of tracks. Without a tier of it, tracks still play, from the samples left.
 #[derive(Debug)]
 pub struct Database<'a> {
-    /// Where each buffer's segments begin in the database's table, and the buffer's hash.
-    clips: Vec<(u32, u32)>,
+    /// For each buffer, its hash and where its segments begin in the database's table.
+    clips: &'a [u8],
     /// The samples each segment has in each tier, by the segment's place in that table.
     segments: Vec<(u32, [Tier; 2])>,
     pub(crate) bulk: [&'a [u8]; 2],
@@ -41,6 +41,9 @@ impl<'a> Database<'a> {
     /// The entry that opens a buffer's rows in the table, and the size of each row.
     const CLIP: u32 = 8;
     const SEGMENT: u32 = 16;
+    /// The sizes of the rows of the list of buffers, and of a chunk's segments.
+    const CLIP_ROW: usize = 8;
+    const SEGMENT_ROW: usize = 20;
 
     /// Open a database whose samples are in `bulk`.
     pub fn read(bytes: &'a [u8], bulk: Bulk<'a>) -> Result<Self, Error> {
@@ -72,9 +75,8 @@ impl<'a> Database<'a> {
             }
         };
 
-        let table = bytes.slice(clip_table as usize, (clips as usize).checked_mul(8).ok_or(Error::Truncated)?)?;
-        let clips = table.chunks_exact(8).map(|row| Bytes(row).u32s(0).map(|[hash, at]| (at, hash))).collect::<Result<Vec<_>, _>>()?;
-        let mut found = Vec::new();
+        let clips = bytes.slice(clip_table as usize, (clips as usize).checked_mul(Self::CLIP_ROW).ok_or(Error::Truncated)?)?;
+        let mut rows: Vec<(u32, [Tier; 2])> = Vec::new();
         let mut chunk_row = Self::HEADER;
         for (tier, chunks) in [medium, low].into_iter().enumerate() {
             for _ in 0..chunks {
@@ -82,28 +84,34 @@ impl<'a> Database<'a> {
                 chunk_row += 8;
                 let Some(bulk) = bulk[tier] else { continue };
                 let chunk = Bytes(bulk).from(at as usize)?;
-                let [_index, _size, rows] = chunk.u32s(0)?;
-                let rows = chunk.slice(12, (rows as usize).checked_mul(20).ok_or(Error::Truncated)?)?;
-                for row in rows.chunks_exact(20) {
+                let [_index, _size, count] = chunk.u32s(0)?;
+                let chunk = chunk.slice(12, (count as usize).checked_mul(Self::SEGMENT_ROW).ok_or(Error::Truncated)?)?;
+                rows.reserve(count as usize);
+                for row in chunk.chunks_exact(Self::SEGMENT_ROW) {
                     let [_hash, kept, samples, _clip, segment] = Bytes(row).u32s(0)?;
-                    found.push((segment, tier, Tier { kept, at: samples }));
+                    let mut tiers = [Tier::default(); 2];
+                    tiers[tier] = Tier { kept, at: samples };
+                    rows.push((segment, tiers));
                 }
             }
         }
-        if found.len() > (segments as usize).saturating_mul(2) {
+        if rows.len() > (segments as usize).saturating_mul(2) {
             return Err(Error::Inconsistent("the database has more segments than it says"));
         }
-        found.sort_unstable_by_key(|(segment, tier, _)| (*segment, *tier));
-        let mut segments: Vec<(u32, [Tier; 2])> = Vec::with_capacity(found.len());
-        for (segment, tier, samples) in found {
-            if segments.last().is_none_or(|last| last.0 != segment) {
-                segments.push((segment, Default::default()));
+        rows.sort_unstable_by_key(|(segment, _)| *segment);
+        // A segment with samples in both tiers has two rows.
+        rows.dedup_by(|second, first| {
+            let same = second.0 == first.0;
+            if same {
+                for (tier, other) in first.1.iter_mut().zip(second.1) {
+                    if tier.kept == 0 {
+                        *tier = other;
+                    }
+                }
             }
-            if let Some(last) = segments.last_mut() {
-                last.1[tier] = samples;
-            }
-        }
-        Ok(Self { clips, segments, bulk: bulk.map(Option::unwrap_or_default) })
+            same
+        });
+        Ok(Self { clips, segments: rows, bulk: bulk.map(Option::unwrap_or_default) })
     }
 
     /// Whether the hash of the database's own buffer is that of its content.
@@ -113,7 +121,7 @@ impl<'a> Database<'a> {
     }
 
     pub(crate) fn holds(&self, clip: u32, hash: u32) -> bool {
-        self.clips.contains(&(clip, hash))
+        self.clips.chunks_exact(Self::CLIP_ROW).any(|row| Bytes(row).u32s(0) == Ok([hash, clip]))
     }
 
     pub(crate) fn tiers(&self, clip: u32, segment: u32) -> [Tier; 2] {

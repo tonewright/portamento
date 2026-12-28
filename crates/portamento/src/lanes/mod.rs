@@ -94,6 +94,18 @@ impl Lanes {
         Self(arch::and_not(self.0, [-0.0; 4]))
     }
 
+    /// All the bits of each lane that is zero, and none of the others'.
+    #[inline(always)]
+    pub fn is_zero(self) -> Self {
+        Self(arch::equal(self.0, [0.0; 4]))
+    }
+
+    /// `other` in the lanes `mask` has all the bits of.
+    #[inline(always)]
+    pub fn or_where(self, mask: Self, other: Self) -> Self {
+        Self(arch::xor(arch::and_not(self.0, mask.0), arch::and(other.0, mask.0)))
+    }
+
     #[inline(always)]
     pub fn sqrt(self) -> Self {
         Self(arch::sqrt(self.0))

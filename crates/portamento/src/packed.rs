@@ -82,28 +82,33 @@ impl<const C: usize> Range<C> {
 }
 
 /// `1 / (2^bits - 1)`, and nothing where there are no bits.
-pub(crate) const SCALES: [f32; bits::MOST as usize + 1] = {
-    let mut scales = [0.0; bits::MOST as usize + 1];
+static SCALES: [f32; 32] = {
+    let mut scales = [0.0; 32];
     let mut n = 1;
-    while n < scales.len() {
-        scales[n] = 1.0 / ((1u32 << n) - 1) as f32;
+    while n <= bits::MOST {
+        scales[n as usize] = 1.0 / ((1u32 << n) - 1) as f32;
         n += 1;
     }
     scales
 };
 
 impl<const C: usize> Pack<C> {
-    /// Say how one track is packed: from bit `at` on, in `bits` a component, which `raw_mark` says are floats. The answer
-    /// is the size of a sample of it.
-    pub fn set(&mut self, track: usize, at: u32, bits: u8, raw_mark: u8) -> u32 {
-        self.at[track] = at;
-        if bits == raw_mark {
-            self.raw |= 1 << track;
-            return C as u32 * bits::WHOLE;
+    /// Say how four tracks are packed: one after another from bit `at` on, each in so many `bits` a component, which
+    /// `raw_mark` says are floats. The answer is the size of a sample of them.
+    #[inline(always)]
+    pub fn set(&mut self, at: u32, bits: [u8; 4], raw_mark: u8) -> u32 {
+        let mut size = 0;
+        self.raw = 0;
+        for (n, bits) in bits.into_iter().enumerate() {
+            let raw = bits == raw_mark;
+            let packed = if raw { 0 } else { bits };
+            self.at[n] = at + size;
+            self.bits[n] = packed;
+            self.raw |= u8::from(raw) << n;
+            self.scale.0[n] = SCALES[usize::from(packed) % SCALES.len()];
+            size += C as u32 * if raw { bits::WHOLE } else { u32::from(bits) };
         }
-        self.bits[track] = bits;
-        self.scale.0[track] = SCALES[usize::from(bits)];
-        C as u32 * u32::from(bits)
+        size
     }
 
     /// The first bit of each track in a sample whose bits begin at `from`.

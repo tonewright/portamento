@@ -30,7 +30,7 @@ macro_rules! binary {
         }
     )*};
 }
-binary!(add _mm_add_ps, sub _mm_sub_ps, mul _mm_mul_ps, div _mm_div_ps, and _mm_and_ps, xor _mm_xor_ps);
+binary!(add _mm_add_ps, sub _mm_sub_ps, mul _mm_mul_ps, div _mm_div_ps, and _mm_and_ps, xor _mm_xor_ps, equal _mm_cmpeq_ps);
 
 /// The bits of `a` that `b` does not have.
 #[inline(always)]

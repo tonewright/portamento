@@ -3,9 +3,9 @@
 use crate::bits;
 use crate::bytes::Bytes;
 use crate::header::Flags;
-use crate::lanes::Lanes;
+use crate::lanes::{best, Lanes, Unpack, Work};
 use crate::packed::{Pack, Range};
-use crate::timeline::Timeline;
+use crate::timeline::{Segment, Timeline};
 use crate::Error;
 
 /// How rotations are stored.
@@ -123,16 +123,32 @@ impl Sections {
 
     /// How every four tracks are packed in one segment.
     pub fn packs(&self, timeline: &Timeline, segment: usize, raw_mark: u8, out: &mut [Pack<3>]) {
+        best(Prepare { sections: self, timeline, segment: &timeline.segments[segment], raw_mark, out });
+    }
+}
+
+struct Prepare<'a> {
+    sections: &'a Sections,
+    timeline: &'a Timeline<'a>,
+    segment: &'a Segment,
+    raw_mark: u8,
+    out: &'a mut [Pack<3>],
+}
+
+impl Work for Prepare<'_> {
+    #[inline(always)]
+    fn run<U: Unpack>(self) {
+        let Self { sections, timeline, segment, raw_mark, mut out } = self;
         let has_ranges = timeline.segments.len() > 1;
-        let segment = &timeline.segments[segment];
         let mut formats = &timeline.bytes[segment.data..];
-        let mut ranges = &timeline.bytes[self.ranges_at(segment.data)..];
-        let mut out = out.iter_mut();
-        for (n, part) in self.parts.iter().enumerate() {
+        let mut ranges = &timeline.bytes[sections.ranges_at(segment.data)..];
+        for (n, part) in sections.parts.iter().enumerate() {
             let mut at = if n == 0 { 0 } else { segment.starts[n - 1] };
+            let own;
+            (own, out) = out.split_at_mut(part.fours());
             if !part.packed {
-                let components = if n == 0 && self.rotations == Rotations::Whole { 4 } else { 3 };
-                for (four, out) in out.by_ref().take(part.fours()).enumerate() {
+                let components = if n == 0 && sections.rotations == Rotations::Whole { 4 } else { 3 };
+                for (four, out) in own.iter_mut().enumerate() {
                     let tracks = (part.tracks - four * 4).min(4) as u32;
                     let step = components * bits::WHOLE;
                     *out = Pack { at: std::array::from_fn(|n| at + n as u32 * step), raw: (1 << tracks) - 1, ..Pack::default() };
@@ -140,50 +156,44 @@ impl Sections {
                 }
                 continue;
             }
-            let slots = self.slots(n);
+            let slots = sections.slots(n);
             let (own_formats, own_ranges);
             (own_formats, formats) = formats.split_at(slots);
-            (own_ranges, ranges) = ranges.split_at(if has_ranges { slots * Self::IN_SEGMENT } else { 0 });
-            let mut own_ranges = own_ranges.chunks(4 * Self::IN_SEGMENT);
-            let mut left = part.tracks;
-            for (formats, out) in own_formats.chunks(4).zip(out.by_ref()) {
-                let mut pack = Pack::default();
-                for (n, bits) in formats.iter().take(left).enumerate() {
-                    at += pack.set(n, at, *bits, raw_mark);
-                }
-                left = left.saturating_sub(4);
-                if let Some(ranges) = own_ranges.next() {
-                    pack.set_ranges(ranges, formats, n == 0);
-                }
-                *out = pack;
+            (own_ranges, ranges) = ranges.split_at(if has_ranges { slots * Sections::IN_SEGMENT } else { 0 });
+            let own_formats = &own_formats[..part.tracks];
+            let mut own_ranges = own_ranges.chunks(4 * Sections::IN_SEGMENT);
+            for (formats, out) in own_formats.chunks(4).zip(own) {
+                // What fills up the last four has no bits.
+                let formats = formats.first_chunk().copied().unwrap_or_else(|| std::array::from_fn(|n| *formats.get(n).unwrap_or(&0)));
+                at += out.set(at, formats, raw_mark);
+                out.range = match own_ranges.next() {
+                    Some(ranges) => segment_range(ranges, formats, n == 0),
+                    None => Range::default(),
+                };
             }
         }
     }
 }
 
-impl Pack<3> {
-    /// The range in a segment of up to four tracks: six bytes each, the least `x`, `y` and `z` and then the extents.
-    /// They are stored one component of four tracks at a time, or one track at a time.
-    fn set_ranges(&mut self, ranges: &[u8], formats: &[u8], by_component: bool) {
-        let mut rows = [[0; 4]; 6];
-        if by_component {
-            rows.iter_mut().zip(ranges.chunks_exact(4)).for_each(|(row, bytes)| row.copy_from_slice(bytes));
-        } else {
-            for (n, track) in ranges.chunks_exact(6).enumerate() {
-                rows.iter_mut().zip(track).for_each(|(row, byte)| row[n] = *byte);
-            }
-        }
-        let byte = Lanes::splat(1.0 / 255.0);
-        let [a, b, c, d, e, f] = rows.map(|row| Lanes::from_bytes(row) * byte);
-        self.range = Range { min: [a, b, c], extent: [d, e, f] };
-        // A track that holds still in the segment has its value here, in two bytes a component.
-        for (n, _) in formats.iter().enumerate().filter(|(_, bits)| **bits == 0) {
-            for c in 0..3 {
-                let (one, two) = (rows[c * 2][n], rows[c * 2 + 1][n]);
-                let value = if by_component { u16::from_be_bytes([one, two]) } else { u16::from_le_bytes([one, two]) };
-                self.range.min[c].0[n] = f32::from(value) * (1.0 / 65535.0);
-                self.range.extent[c].0[n] = 0.0;
-            }
-        }
+/// The range in a segment of up to four tracks: six bytes each, the least `x`, `y` and `z` and then the extents. They are
+/// stored one component of four tracks at a time, or one track at a time.
+#[inline(always)]
+fn segment_range(ranges: &[u8], formats: [u8; 4], by_component: bool) -> Range<3> {
+    let rows: [[u8; 4]; 6] = match (by_component, ranges.first_chunk::<24>()) {
+        (true, Some(all)) => std::array::from_fn(|row| std::array::from_fn(|n| all[row * 4 + n])),
+        (false, Some(all)) => std::array::from_fn(|row| std::array::from_fn(|n| all[n * 6 + row])),
+        (_, None) => std::array::from_fn(|row| std::array::from_fn(|n| *ranges.get(n * 6 + row).unwrap_or(&0))),
+    };
+    // A track that holds still in the segment has its value here instead, in two bytes a component.
+    let still = Lanes::from_bytes(formats).is_zero();
+    let value = |c: usize| {
+        let (high, low) = if by_component { (rows[c * 2], rows[c * 2 + 1]) } else { (rows[c * 2 + 1], rows[c * 2]) };
+        let whole = Lanes::from_ints(std::array::from_fn(|n| i32::from(u16::from_be_bytes([high[n], low[n]]))));
+        whole * Lanes::splat(1.0 / 65535.0)
+    };
+    let byte = |row: [u8; 4]| Lanes::from_bytes(row) * Lanes::splat(1.0 / 255.0);
+    Range {
+        min: std::array::from_fn(|c| byte(rows[c]).or_where(still, value(c))),
+        extent: std::array::from_fn(|c| byte(rows[c + 3]).or_where(still, Lanes::default())),
     }
 }
