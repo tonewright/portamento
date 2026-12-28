@@ -30,5 +30,4 @@ The licence of all three:
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 > SOFTWARE.
 
-Portamento links [`thiserror`](https://crates.io/crates/thiserror), under the MIT or Apache 2.0 licence. The names of
-engines and studios belong to their owners, who have no part in Portamento.
+Portamento links no other library. The names of engines and studios belong to their owners, who have no part in it.

@@ -26,7 +26,7 @@ time.
 - **Exact.** Every value has the original's bits, compared over 27 million of them, but in [the clips that the original
   misreads](docs/DESIGN.md#exactness).
 - **Safe with untrusted files.** A damaged file gives an error or a wrong pose, never a crash. Every reader is fuzzed.
-- **Small.** Pure Rust with one dependency, and no C++ compiler. You pass bytes in and choose the buffer for the pose.
+- **Small.** Pure Rust without dependencies or a C++ compiler. You pass bytes in and choose the buffer for the pose.
 
 ## Install
 

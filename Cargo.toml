@@ -23,8 +23,6 @@ broken_intra_doc_links = "deny"
 private_intra_doc_links = "deny"
 
 [workspace.dependencies]
-thiserror = "2"
-
 portamento = { path = "crates/portamento" }
 clips = { path = "tools/clips" }
 
