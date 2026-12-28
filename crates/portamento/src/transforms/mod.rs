@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 stringwright
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Tracks of rotations, translations and scales.
 
 mod player;
@@ -120,6 +123,9 @@ impl<'a> Transforms<'a> {
             constants.place(part, &constant, &mut still)?;
         }
 
+        if parts == 2 && fields.moving[2] + fields.constant[2] > 0 {
+            return Err(Error::Inconsistent("tracks without scales have some"));
+        }
         let sections = Sections::new(rotations, flags, fields.moving);
         if fields.packed != sections.packed() {
             return Err(Error::Inconsistent("the packed tracks are not as many as were counted"));

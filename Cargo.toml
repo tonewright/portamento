@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "tools/bench"]
+members = ["crates/*", "tools/bench", "tools/clips", "tools/spoilt"]
+exclude = ["tools/checks", "tools/fuzz"]
 
 [workspace.package]
 version = "0.1.0"
@@ -25,6 +26,7 @@ private_intra_doc_links = "deny"
 thiserror = "2"
 
 portamento = { path = "crates/portamento" }
+clips = { path = "tools/clips" }
 
 [profile.dev]
 opt-level = 1

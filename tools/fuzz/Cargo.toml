@@ -1,0 +1,33 @@
+[package]
+name = "portamento-fuzz"
+version = "0.0.0"
+edition = "2021"
+description = "The fuzz targets of Portamento's readers, run by cargo-fuzz"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+spoilt = { path = "../spoilt" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "clip"
+path = "targets/clip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "split"
+path = "targets/split.rs"
+test = false
+doc = false
+bench = false

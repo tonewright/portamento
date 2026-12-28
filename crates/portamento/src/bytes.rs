@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 stringwright
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Little-endian reads at offsets a file supplies.
 
 use crate::Error;

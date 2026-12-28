@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 stringwright
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! The three parts of a sample: every moving rotation, then translation, then scale.
 
 use crate::bits;
@@ -136,8 +139,8 @@ impl Work for Prepare<'_> {
                 for (eight, out) in own.iter_mut().enumerate() {
                     let tracks = (part.tracks - eight * WIDTH).min(WIDTH) as u32;
                     let step = components * bits::WHOLE;
-                    *out = Pack { at: std::array::from_fn(|n| at + n as u32 * step), raw: ((1u32 << tracks) - 1) as u8, ..Pack::default() };
-                    at += tracks * step;
+                    *out = Pack { at: std::array::from_fn(|n| at.wrapping_add(n as u32 * step)), raw: ((1u32 << tracks) - 1) as u8, ..Pack::default() };
+                    at = at.wrapping_add(tracks * step);
                 }
                 continue;
             }

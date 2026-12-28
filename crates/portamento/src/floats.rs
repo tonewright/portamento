@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 stringwright
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Tracks of one to four floats: curves, colours, whatever a game animates beside its bones.
 
 use crate::bits;

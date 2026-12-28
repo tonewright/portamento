@@ -1,7 +1,7 @@
 # Builds, and what a person keeps here unshared
 /target/
 /tools/fuzz/target/
-/tools/rivals/target/
+/tools/checks/target/
 /tools/fuzz/corpus/
 /tools/fuzz/artifacts/
 /local/
@@ -15,6 +15,7 @@
 *.exe
 *.dll
 *.pdb
+*.obj
 
 # Machine settings
 /.vscode/

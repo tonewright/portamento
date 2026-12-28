@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 stringwright
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Plain arithmetic, for any processor. The others are tested against it.
 
 use super::{Eight, Places, Processor, WIDTH};

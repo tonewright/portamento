@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 stringwright
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! SSE2, which every x86-64 processor has, four floats at a time. Rust asks for `unsafe` wherever a processor's feature is
 //! used.
 #![allow(unsafe_code)]

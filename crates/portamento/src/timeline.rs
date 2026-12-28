@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 stringwright
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Which samples a time falls between, and where their bits are.
 
 use crate::bytes::Bytes;
@@ -156,6 +159,9 @@ impl<'a> Timeline<'a> {
             if self.stripped && samples > MOST_KEPT {
                 return Err(Error::Inconsistent("a segment has more samples than it can name"));
             }
+            if segment.starts[1] > segment.pose_bits {
+                return Err(Error::Inconsistent("a sample is shorter than its parts"));
+            }
             let own = if self.stripped { segment.kept.count_ones() } else { samples };
             let tiers = segment.tiers.iter().zip(self.bulk);
             if !fits(self.bytes, segment.stream, own, segment.pose_bits)
@@ -170,7 +176,7 @@ impl<'a> Timeline<'a> {
     /// The samples around a time in seconds, held to the tracks' own duration.
     pub fn at(&self, time: f32) -> Span {
         // A time that is not a number becomes the first sample's.
-        let time = time.min(self.duration).max(0.0);
+        let time = time.max(0.0).min(self.duration);
         let mut place = time * self.rate;
         let last = self.samples - 1;
         let mut first = place as u32;
@@ -182,7 +188,7 @@ impl<'a> Timeline<'a> {
 
     /// One sample, which is blended from its neighbours if it was left out.
     pub fn sample(&self, sample: usize) -> Span {
-        let sample = (sample as u32).min(self.samples - 1);
+        let sample = sample.min(self.samples as usize - 1) as u32;
         self.span(sample as f32, sample)
     }
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 stringwright
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! The packed stream: big-endian, with no padding between values.
 
 /// The most bits a packed component has. A wider one is a whole float.

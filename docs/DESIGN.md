@@ -1,0 +1,68 @@
+# Design
+
+**Status:** built, 2026-12-28. What belongs in Portamento, how a pose is decoded, and the choices that make it fast and exact.
+
+The name is a musical one: a portamento slides from one note to the next, as a pose does between two samples.
+
+## What belongs here
+
+Portamento turns ACL's bytes into numbers. It does not know what the numbers move.
+
+| Portamento | The program that uses it |
+| :--- | :--- |
+| reads a buffer of tracks, and the database it may have been split into | finds those buffers in the engine's files |
+| gives the transform of each track, relative to its parent | knows the bones' names, and builds a skeleton from them |
+| finds the samples around a time, and blends them | chooses the time, and blends one clip with another |
+| lets many threads read one clip | starts the threads |
+
+It does not compress. The original does, and nothing is gained by a second encoder.
+
+## How a clip is stored
+
+A clip has *tracks*, one for each bone or curve, and *samples*, at a fixed rate. What does not move is stored once. What
+moves is stored for each sample, one sample after another, in a stream of bits.
+
+A moving value is a whole number of a few bits. It says how far the value lies between the least and the most the track
+takes in a *segment* of about sixteen samples, and those two in turn lie between the least and the most in the whole
+clip. How many bits a track has differs from segment to segment. A rotation is stored as `x`, `y` and `z`; as its length is
+one, `w` follows from them.
+
+## Interface
+
+**A clip is read, then played.** `Transforms::read` checks the headers and that each sample lies inside the buffer. The clip
+borrows the bytes and never changes, so threads can share it. `player` makes the part that changes.
+
+**A player remembers.** It holds the last two samples it decoded, and how the segment they lie in is packed. Where a game
+shows more poses a second than the clip has samples, most of them need no decoding, only a blend. Poses in any other
+order are as right, and slower.
+
+**You own the pose.** `pose` writes to the slice you pass, and takes no memory. A slice of the wrong length is a mistake in
+the program, not in a file, so it panics.
+
+**Transforms and floats are apart.** They share the timeline, the database and the unpacking. A pose of bones and a row of
+numbers have nothing to share beyond that, so there is no trait over both.
+
+**A damaged clip may give a wrong pose.** Reading checks what keeps decoding inside the buffers, not every byte: a wrong
+number of bits in a track counts as none. `Header::verify` finds a changed byte, but has to read them all.
+
+## Speed
+
+**Eight tracks at a time.** The code is written once, over a type of eight floats, and compiled for each kind of
+processor. `Processor` is what each does in its own way: the arithmetic, and how it takes packed numbers out of the
+stream. `best` picks one while the program runs. `Portable` is plain Rust, which ARM uses today and the other two are
+tested against; a processor of its own for NEON would be one file.
+
+**A segment is prepared once.** How many bits each track has, where it begins in a sample, and its range are worked out
+for a whole segment and kept, in the shape the loop over a sample wants. The original works them out for each pose.
+
+**Decoding does not ask.** Whole floats among packed tracks are rare. The main loop decodes them wrongly, without a branch,
+and a second pass, run only where there are some, puts them right.
+
+**Opening does not read ahead.** A segment is first looked at when a pose needs it, as its bytes are seldom in the
+processor's cache.
+
+## Exactness
+
+The order of additions, and where the original multiplies by a rounded inverse rather than divide, change the last bit
+of a value. Portamento does each in the original's order, and uses no fused multiply-add, which the original does not
+either. The tests hold every kind of clip to the original's own output, and every kind of processor to plain arithmetic.

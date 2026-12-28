@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 stringwright
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Eight tracks of one or three packed components each, unpacked together.
 //!
 //! The loops here are written out: at this width `array::map` is called rather than inlined.

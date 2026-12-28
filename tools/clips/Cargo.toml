@@ -1,0 +1,12 @@
+[package]
+name = "clips"
+version.workspace = true
+edition.workspace = true
+description = "Clips the original compressed, with the poses it decodes from them, and a file of many clips"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

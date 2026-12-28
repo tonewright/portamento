@@ -1,0 +1,304 @@
+// SPDX-FileCopyrightText: 2026 stringwright
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Makes the clips the tests read: `make <pack>`. The motion is made up. Every way ACL 2.1 stores a clip is there.
+#include <acl/compression/compress.h>
+#include <acl/core/ansi_allocator.h>
+#include <acl/core/compressed_database.h>
+#include <acl/core/compressed_tracks.h>
+#include <acl/core/hash.h>
+#include <acl/compression/transform_error_metrics.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+using namespace acl;
+
+namespace {
+ansi_allocator heap;
+struct part { const void* data; uint32_t size; };
+std::vector<uint8_t> pack = { 'P', 'A', 'C', 'K', 0, 0, 0, 0 };
+
+void put(const std::string& name, part transforms, part floats, part database = {}, part bulk = {}) {
+	const auto number = [](uint32_t n) { const uint8_t* b = reinterpret_cast<const uint8_t*>(&n); pack.insert(pack.end(), b, b + 4); };
+	const part parts[] = { transforms, floats, database, bulk };
+	for (const part& p : parts) number(p.size);
+	number(uint32_t(name.size()));
+	pack.insert(pack.end(), name.begin(), name.end());
+	for (const part& p : parts) {
+		pack.resize((pack.size() + 15) & ~size_t(15));
+		const uint8_t* data = static_cast<const uint8_t*>(p.data);
+		pack.insert(pack.end(), data, data + p.size);
+	}
+	++pack[4];
+}
+
+void check(const error_result& result) {
+	if (result.any()) { std::fprintf(stderr, "%s\n", result.c_str()); std::exit(1); }
+}
+
+part of(const compressed_tracks* tracks) { return { tracks, tracks->get_size() }; }
+
+// Bone 0 is at rest, bone 1 holds still elsewhere, and the rest move: one a long way, one hardly at all, one only at first.
+track_array_qvvf bones(uint32_t count, uint32_t samples, bool scaled, bool loops = false) {
+	track_array_qvvf tracks(heap, count);
+	for (uint32_t bone = 0; bone < count; ++bone) {
+		track_desc_transformf desc;
+		desc.output_index = bone;
+		desc.parent_index = bone == 0 ? k_invalid_track_index : bone - 1;
+		track_qvvf track = track_qvvf::make_reserve(desc, heap, samples, 30.0F);
+		for (uint32_t n = 0; n < samples; ++n) {
+			const float turn = float(n) / float(samples - 1) * 6.2831853F, own = float(bone) * 0.7F;
+			const bool settled = bone == 4 && n > samples / 3 && !loops;
+			const float reach = bone == 0 ? 0.0F : bone == 3 ? 0.002F : settled ? 0.4F : 1.0F;
+			const float phase = bone == 1 || settled ? 1.0F : turn;
+			const rtm::vector4f axis = rtm::vector_normalize3(rtm::vector_set(std::sin(own), std::cos(own), 0.5F, 0.0F));
+			const rtm::quatf rotation = rtm::quat_from_axis_angle(axis, std::sin(phase + own) * reach);
+			const float far = bone == 2 ? 5000.0F : 3.0F;
+			const bool moves = bone % 3 != 1 || bone == 1;
+			const rtm::vector4f translation = moves ? rtm::vector_set(std::sin(phase) * far * reach, std::cos(phase * 2.0F + own) * reach, own * reach, 0.0F) : rtm::vector_zero();
+			const float size = scaled && bone % 4 == 2 ? 1.0F + std::sin(phase + own) * 0.3F : scaled && bone == 1 ? 1.5F : 1.0F;
+			track[n] = rtm::qvv_set(rotation, translation, rtm::vector_set(size, size * size, 1.0F, 0.0F));
+		}
+		tracks[bone] = std::move(track);
+	}
+	return tracks;
+}
+
+compressed_tracks* compress(const track_array_qvvf& tracks, const compression_settings& settings) {
+	output_stats stats;
+	compressed_tracks* result = nullptr;
+	check(compress_track_list(heap, tracks, settings, result, stats));
+	return result;
+}
+
+template<class type>
+void append(std::vector<uint8_t>& to, type value) {
+	const uint8_t* bytes = reinterpret_cast<const uint8_t*>(&value);
+	to.insert(to.end(), bytes, bytes + sizeof(type));
+}
+
+template<class type>
+void set(std::vector<uint8_t>& to, size_t at, type value) { std::memcpy(to.data() + at, &value, sizeof(type)); }
+
+void align(std::vector<uint8_t>& to, size_t by) { while (to.size() % by != 0) to.push_back(0); }
+
+// Bits, the first in the highest of the first byte.
+struct bit_writer {
+	std::vector<uint8_t> bytes;
+	size_t count = 0;
+	void copy(const uint8_t* from, size_t at, size_t bits) {
+		for (size_t n = at; n < at + bits; ++n, ++count) {
+			if (count % 8 == 0) bytes.push_back(0);
+			bytes.back() |= uint8_t((from[n / 8] >> (7 - n % 8) & 1) << (7 - count % 8));
+		}
+	}
+};
+
+// The first eight bytes are the size and the hash of the rest.
+void seal(std::vector<uint8_t>& buffer) {
+	set(buffer, 0, uint32_t(buffer.size()));
+	set(buffer, 4, hash32(buffer.data() + 8, buffer.size() - 8));
+}
+
+// Nothing public writes HoYoverse's layout of floats with a database, so this turns the usual one into it: segments of 16
+// samples, of which the first and the last stay, and the rest go to the two tiers and the clip by turns.
+void hoyoverse(const char* name, const compressed_tracks& tracks) {
+	const uint8_t* source = reinterpret_cast<const uint8_t*>(&tracks) + 32;
+	uint32_t fields[5];
+	std::memcpy(fields, source, sizeof(fields));
+	const uint32_t count = tracks.get_num_tracks(), samples = tracks.get_num_samples_per_track(), pose_bits = fields[0];
+	const uint8_t* rates = source + fields[1];
+	const float* constants = reinterpret_cast<const float*>(source + fields[2]);
+	const float* ranges = reinterpret_cast<const float*>(source + fields[3]);
+
+	std::vector<uint32_t> kinds((count + 15) / 16);
+	std::vector<uint8_t> formats;
+	std::vector<float> kept_constants, kept_ranges;
+	for (uint32_t n = 0; n < count; ++n) {
+		uint32_t kind = 2;
+		if (rates[n] == 0) {
+			kind = *constants != 0.0F ? 1 : 0;
+			if (kind == 1) kept_constants.push_back(*constants);
+			++constants;
+		} else {
+			const bool whole = rates[n] == 24;
+			kept_ranges.push_back(whole ? 0.0F : ranges[0]);
+			kept_ranges.push_back(whole ? 1.0F : ranges[1]);
+			ranges += whole ? 0 : 2;
+			formats.push_back(rates[n]);
+		}
+		kinds[n / 16] |= kind << (30 - 2 * (n % 16));
+	}
+
+	const uint32_t of_segment = 16, segments = (samples + of_segment - 1) / of_segment;
+	std::vector<uint8_t> clip(32 + 28);
+	std::memcpy(clip.data(), &tracks, 32);
+	set(clip, 12, uint16_t(compressed_tracks_version16::vHoYo));
+	set(clip, 28, uint32_t(1) << 8);
+	const auto here = [&clip]() { return uint32_t(clip.size() - 32); };
+	const auto field = [&clip](uint32_t n, uint32_t value) { set(clip, 32 + n * 4, value); };
+	field(0, uint32_t(formats.size()));
+	field(1, segments);
+	for (uint32_t n = 0; n < segments; ++n) append(clip, n * of_segment);
+	append(clip, ~0U);
+	field(2, here());
+	const size_t headers = clip.size();
+	clip.resize(clip.size() + segments * 20);
+	field(3, here());
+	for (uint32_t word : kinds) append(clip, word);
+	field(4, here());
+	append(clip, 0U);
+	field(5, here());
+	for (float value : kept_constants) append(clip, value);
+	field(6, here());
+	for (float value : kept_ranges) append(clip, value);
+
+	std::vector<uint8_t> tiers[2];
+	for (uint32_t tier = 0; tier < 2; ++tier) {
+		append(tiers[tier], 0U);
+		append(tiers[tier], 0U);
+		append(tiers[tier], segments);
+		tiers[tier].resize(12 + segments * 20);
+	}
+	for (uint32_t segment = 0; segment < segments; ++segment) {
+		const uint32_t first = segment * of_segment, last = std::min(first + of_segment, samples) - 1;
+		uint32_t kept[3] = {};
+		bit_writer stream[3];
+		for (uint32_t n = first; n <= last; ++n) {
+			const uint32_t to = n == first || n == last ? 2 : n % 3;
+			kept[to] |= 0x80000000U >> (n - first);
+			stream[to].copy(source + fields[4], size_t(n) * pose_bits, pose_bits);
+		}
+		align(clip, 4);
+		const uint32_t header[] = { pose_bits, 0, 0, here(), kept[2] };
+		std::memcpy(clip.data() + headers + segment * 20, header, 20);
+		clip.insert(clip.end(), formats.begin(), formats.end());
+		align(clip, 4);
+		clip.insert(clip.end(), stream[2].bytes.begin(), stream[2].bytes.end());
+		for (uint32_t tier = 0; tier < 2; ++tier) {
+			align(tiers[tier], 4);
+			const uint32_t row[] = { 0, kept[tier], uint32_t(tiers[tier].size()), 0, 8 + segment * 16 };
+			std::memcpy(tiers[tier].data() + 12 + segment * 20, row, 20);
+			tiers[tier].insert(tiers[tier].end(), stream[tier].bytes.begin(), stream[tier].bytes.end());
+		}
+	}
+	clip.resize(clip.size() + 15);
+	seal(clip);
+	uint32_t hash;
+	std::memcpy(&hash, clip.data() + 4, 4);
+
+	std::vector<uint8_t> bulk;
+	for (std::vector<uint8_t>& tier : tiers) {
+		tier.resize(tier.size() + 15);
+		align(tier, 4);
+		set(tier, 4, uint32_t(tier.size()));
+		for (uint32_t segment = 0; segment < segments; ++segment) set(tier, 12 + segment * 20, hash);
+		bulk.insert(bulk.end(), tier.begin(), tier.end());
+	}
+	std::vector<uint8_t> database(8);
+	const uint32_t medium = uint32_t(tiers[0].size()), low = uint32_t(tiers[1].size());
+	append(database, 0xac11db01U);
+	append(database, uint32_t(compressed_tracks_version16::vHoYo));
+	const uint32_t header[] = { 1, 1, 1024 * 1024, 1, segments, 56 + 16, medium, low, ~0U, ~0U };
+	for (uint32_t value : header) append(database, value);
+	append(database, hash32(tiers[0].data(), medium));
+	append(database, hash32(tiers[1].data(), low));
+	const uint32_t rows[] = { medium, 0, low, 0, hash, 0 };
+	for (uint32_t value : rows) append(database, value);
+	database.resize(database.size() + 15);
+	seal(database);
+	const auto whole = [](const std::vector<uint8_t>& bytes) { return part{ bytes.data(), uint32_t(bytes.size()) }; };
+	put(name, {}, whole(clip), whole(database), whole(bulk));
+}
+
+template<class track_type, class desc_type, class value_fn>
+compressed_tracks* floats(const char* name, uint32_t samples, value_fn value) {
+	const uint32_t count = 11;
+	track_array tracks(heap, count);
+	for (uint32_t n = 0; n < count; ++n) {
+		desc_type desc;
+		desc.output_index = n;
+		desc.precision = n == 5 ? 0.0F : 0.001F;
+		track_type track = track_type::make_reserve(desc, heap, samples, 60.0F);
+		for (uint32_t sample = 0; sample < samples; ++sample) {
+			const float t = float(sample) * 0.11F + float(n);
+			const float a = n == 0 ? 0.0F : n == 1 ? 7.25F : n == 5 ? std::sin(t) * 1.0e7F : std::sin(t) * float(n);
+			track[sample] = value(a, a * 0.5F + 1.0F, -a, n == 1 ? 2.0F : std::cos(t));
+		}
+		tracks[n] = std::move(track);
+	}
+	output_stats stats;
+	compressed_tracks* result = nullptr;
+	check(compress_track_list(heap, tracks, compression_settings(), result, stats));
+	put(name, {}, of(result));
+	return result;
+}
+}
+
+int main(int, char** args) {
+	qvvf_transform_error_metric metric;
+	compression_settings packed = get_default_compression_settings();
+	packed.error_metric = &metric;
+	packed.optimize_loops = false;
+	packed.keyframe_stripping.strip_trivial = false;
+
+	put("one segment", of(compress(bones(9, 12, false), packed)), {});
+	put("several segments", of(compress(bones(21, 97, false), packed)), {});
+	put("scaled", of(compress(bones(35, 70, true), packed)), {});
+	put("one sample", of(compress(bones(5, 2, true), packed)), {});
+
+	compression_settings loops = packed;
+	loops.optimize_loops = true;
+	put("wraps", of(compress(bones(6, 45, true, true), loops)), {});
+
+	compression_settings whole = packed;
+	whole.rotation_format = rotation_format8::quatf_full;
+	whole.translation_format = whole.scale_format = vector_format8::vector3f_full;
+	put("whole floats", of(compress(bones(6, 20, true), whole)), {});
+	whole.rotation_format = rotation_format8::quatf_drop_w_full;
+	put("whole floats without w", of(compress(bones(11, 40, true), whole)), {});
+	whole.translation_format = vector_format8::vector3f_variable;
+	put("some packed, some whole", of(compress(bones(11, 40, true), whole)), {});
+
+	compression_settings stripped = packed;
+	stripped.keyframe_stripping.proportion = 0.4F;
+	put("samples left out", of(compress(bones(9, 80, true), stripped)), {});
+
+	compression_settings split = packed;
+	split.enable_database_support = true;
+	const compressed_tracks* sources[] = { compress(bones(9, 80, true), split), compress(bones(13, 50, false), split) };
+	compression_database_settings tiers;
+	tiers.medium_importance_tier_proportion = 0.3F;
+	tiers.low_importance_tier_proportion = 0.3F;
+	compressed_tracks* results[2] = {};
+	compressed_database* database = nullptr;
+	check(build_database(heap, tiers, sources, 2, results, database));
+	put("split, one database", of(results[0]), {}, { database, database->get_size() });
+	compressed_database* apart = nullptr;
+	uint8_t* medium = nullptr;
+	uint8_t* low = nullptr;
+	check(split_database_bulk_data(heap, *database, apart, medium, low));
+	std::vector<uint8_t> bulk(medium, medium + apart->get_bulk_data_size(quality_tier::medium_importance));
+	bulk.resize((bulk.size() + 3) & ~size_t(3));
+	bulk.insert(bulk.end(), low, low + apart->get_bulk_data_size(quality_tier::lowest_importance));
+	put("split, samples apart", of(results[1]), {}, { apart, apart->get_size() }, { bulk.data(), uint32_t(bulk.size()) });
+
+	const compressed_tracks* curves = floats<track_float1f, track_desc_scalarf>("one float", 40, [](float a, float, float, float) { return a; });
+	hoyoverse("one float, split by HoYoverse", *curves);
+	floats<track_float2f, track_desc_scalarf>("two floats", 9, [](float a, float b, float, float) { return rtm::float2f{ a, b }; });
+	floats<track_float3f, track_desc_scalarf>("three floats", 40, [](float a, float b, float c, float) { return rtm::float3f{ a, b, c }; });
+	floats<track_float4f, track_desc_scalarf>("four floats", 40, [](float a, float b, float c, float d) { return rtm::float4f{ a, b, c, d }; });
+	floats<track_vector4f, track_desc_scalarf>("vectors", 12, [](float a, float b, float c, float d) { return rtm::vector_set(a, b, c, d); });
+
+	std::FILE* file = std::fopen(args[1], "wb");
+	std::fwrite(pack.data(), 1, pack.size(), file);
+	std::fclose(file);
+	std::printf("%u clips, %zu bytes\n", pack[4], pack.size());
+	return 0;
+}

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 stringwright
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Eight floats at a time, on whatever the processor has: [`Processor`] says what each kind does its own way, and [`best`]
 //! picks one at run time. All of them give the same bits.
 
@@ -7,6 +10,8 @@ mod avx2;
 mod portable;
 #[cfg(target_arch = "x86_64")]
 mod sse2;
+#[cfg(test)]
+mod tests;
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) use avx2::Avx2;

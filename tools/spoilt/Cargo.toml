@@ -1,0 +1,16 @@
+[package]
+name = "spoilt"
+version.workspace = true
+edition.workspace = true
+description = "Runs every reader of Portamento over arbitrary bytes, for the fuzzer"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clips.workspace = true
+portamento.workspace = true

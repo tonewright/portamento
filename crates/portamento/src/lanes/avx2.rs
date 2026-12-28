@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 stringwright
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! AVX2: eight floats in one register, a shift of its own for each, and any bytes to any place.
 #![allow(unsafe_code)]
 
