@@ -81,7 +81,7 @@ impl Lanes {
 
     #[inline(always)]
     pub fn from_bytes(bytes: [u8; 4]) -> Self {
-        Self::from_ints(bytes.map(i32::from))
+        Self(arch::from_bytes(bytes))
     }
 
     #[inline(always)]
@@ -127,5 +127,28 @@ impl Lanes {
     #[inline(always)]
     pub fn transposed([x, y, z, w]: [Self; 4]) -> [[f32; 4]; 4] {
         arch::transposed([x.0, y.0, z.0, w.0])
+    }
+}
+
+/// How four values are packed: one after another from bit `at` on, in so many `bits` a component. `raw_mark` bits mean
+/// whole floats.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Places {
+    /// The first bit of each.
+    pub at: [u32; 4],
+    /// The first bit after them.
+    pub end: u32,
+    /// A bit for each that is whole floats.
+    pub raw: u8,
+    /// One over the largest number each one's components can hold, or 0 where they have no bits.
+    pub scale: Lanes,
+}
+
+impl Places {
+    #[inline(always)]
+    pub fn new(at: u32, components: u32, bits: [u8; 4], raw_mark: u8) -> Self {
+        let (at, end, raw, powers) = arch::places(at, components, bits, raw_mark);
+        let most = Lanes(powers) - Lanes::splat(1.0);
+        Self { at, end, raw, scale: (Lanes::splat(1.0) / most).or_where(most.is_zero(), Lanes::default()) }
     }
 }

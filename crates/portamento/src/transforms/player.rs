@@ -12,13 +12,15 @@ pub struct Player<'c, 'a> {
     /// How the tracks are packed in the segment decoded last.
     packs: Vec<Pack<3>>,
     segment: Option<u32>,
+    /// Whether any track there is whole floats.
+    has_raw: bool,
     recent: Recent<Four>,
 }
 
 impl<'c, 'a> Player<'c, 'a> {
     pub(super) fn new(clip: &'c Transforms<'a>) -> Self {
         let fours = clip.sections.fours();
-        Self { clip, packs: vec![Pack::default(); fours], segment: None, recent: Recent::new(fours) }
+        Self { clip, packs: vec![Pack::default(); fours], segment: None, has_raw: false, recent: Recent::new(fours) }
     }
 
     /// The pose at a time in seconds, blended from the samples around it. A time outside the clip gives the nearest
@@ -47,14 +49,18 @@ impl<'c, 'a> Player<'c, 'a> {
     }
 
     fn place(&mut self, timeline: &Timeline, span: &Span, out: &mut [Transform]) {
-        let Self { clip, packs, segment, recent } = self;
+        let Self { clip, packs, segment, has_raw, recent } = self;
         let [first, second] = recent.load(span, |key, values| {
             if *segment != Some(key.segment) {
                 clip.sections.packs(timeline, key.segment as usize, clip.header.version.raw_mark(), packs);
+                *has_raw = packs.iter().any(|pack| pack.raw != 0);
                 *segment = Some(key.segment);
             }
             let (stream, from) = timeline.stream(key);
-            best(Decode { sections: &clip.sections, ranges: &clip.ranges, packs, stream, from, out: values });
+            best(Decode { sections: &clip.sections, ranges: &clip.ranges, packs, stream, from, out: &mut *values });
+            if *has_raw {
+                decode_raw(&clip.sections, packs, stream, from, values);
+            }
         });
 
         best(Blend { clip, first, second, alpha: span.alpha, out });
@@ -75,18 +81,28 @@ impl Work for Decode<'_> {
     #[inline(always)]
     fn run<U: Unpack>(self) {
         let Self { sections, ranges, packs, stream, from, out } = self;
-        let tracks = packs.iter().zip(ranges).zip(&mut *out);
         let rotations = sections.parts[0].fours();
-        let whole = sections.rotations == Rotations::Whole;
-        for (n, ((pack, range), out)) in tracks.enumerate() {
+        let (rotated, moved) = out.split_at_mut(rotations);
+        let tracks = packs.iter().zip(ranges);
+        for ((pack, range), out) in tracks.clone().zip(rotated) {
+            *out = with_w(pack.unpack::<U>(range, stream, from));
+        }
+        for ((pack, range), out) in tracks.skip(rotations).zip(moved) {
             let [x, y, z] = pack.unpack::<U>(range, stream, from);
-            *out = if n >= rotations {
-                [x, y, z, Lanes::default()]
-            } else if whole {
-                [x, y, z, Lanes(pack.at.map(|at| bits::raw::<4>(stream, from + at as usize)[3]))]
-            } else {
-                with_w([x, y, z])
-            };
+            *out = [x, y, z, Lanes::default()];
+        }
+    }
+}
+
+/// The tracks that are whole floats, which are rare unless a clip has no others.
+fn decode_raw(sections: &Sections, packs: &[Pack<3>], stream: &[u8], from: usize, out: &mut [Four]) {
+    let rotations = sections.parts[0].fours();
+    for (n, (pack, out)) in packs.iter().zip(out).enumerate().filter(|(_, (pack, _))| pack.raw != 0) {
+        pack.place_raw(stream, from, out);
+        if n < rotations {
+            let [x, y, z, w] = with_w([out[0], out[1], out[2]]);
+            let whole = sections.rotations == Rotations::Whole;
+            *out = [x, y, z, if whole { Lanes(pack.at.map(|at| bits::raw::<1>(stream, from + at as usize + 96)[0])) } else { w }];
         }
     }
 }

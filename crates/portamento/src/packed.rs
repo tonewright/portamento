@@ -2,7 +2,7 @@
 
 use crate::bits;
 use crate::bytes::floats;
-use crate::lanes::{Lanes, Unpack};
+use crate::lanes::{Lanes, Places, Unpack};
 
 /// Four vectors, each component in a lane of its own.
 pub(crate) type Four = [Lanes; 4];
@@ -23,7 +23,7 @@ pub(crate) struct Pack<const C: usize> {
     pub bits: [u8; 4],
     /// A bit for each whose components are whole floats, outside all ranges.
     pub raw: u8,
-    /// The largest number each one's bits can hold, inverted.
+    /// One over the largest number each one's bits can hold.
     pub scale: Lanes,
     pub range: Range<C>,
 }
@@ -81,34 +81,14 @@ impl<const C: usize> Range<C> {
     }
 }
 
-/// `1 / (2^bits - 1)`, and nothing where there are no bits.
-static SCALES: [f32; 32] = {
-    let mut scales = [0.0; 32];
-    let mut n = 1;
-    while n <= bits::MOST {
-        scales[n as usize] = 1.0 / ((1u32 << n) - 1) as f32;
-        n += 1;
-    }
-    scales
-};
-
 impl<const C: usize> Pack<C> {
     /// Say how four tracks are packed: one after another from bit `at` on, each in so many `bits` a component, which
-    /// `raw_mark` says are floats. The answer is the size of a sample of them.
+    /// `raw_mark` says are floats. The answer is the first bit after them.
     #[inline(always)]
     pub fn set(&mut self, at: u32, bits: [u8; 4], raw_mark: u8) -> u32 {
-        let mut size = 0;
-        self.raw = 0;
-        for (n, bits) in bits.into_iter().enumerate() {
-            let raw = bits == raw_mark;
-            let packed = if raw { 0 } else { bits };
-            self.at[n] = at + size;
-            self.bits[n] = packed;
-            self.raw |= u8::from(raw) << n;
-            self.scale.0[n] = SCALES[usize::from(packed) % SCALES.len()];
-            size += C as u32 * if raw { bits::WHOLE } else { u32::from(bits) };
-        }
-        size
+        let places = Places::new(at, C as u32, bits, raw_mark);
+        (self.at, self.bits, self.raw, self.scale) = (places.at, bits, places.raw, places.scale);
+        places.end
     }
 
     /// The first bit of each track in a sample whose bits begin at `from`.
@@ -118,16 +98,12 @@ impl<const C: usize> Pack<C> {
     }
 
     #[inline(always)]
-    fn restore(&self, ints: [Lanes; C], clip: &Range<C>, stream: &[u8], from: usize) -> [Lanes; C] {
-        let mut values = clip.restore(self.range.restore(ints.map(|ints| ints * self.scale)));
-        if self.raw != 0 {
-            self.place_raw(stream, from, &mut values);
-        }
-        values
+    fn restore(&self, ints: [Lanes; C], clip: &Range<C>) -> [Lanes; C] {
+        clip.restore(self.range.restore(ints.map(|ints| ints * self.scale)))
     }
 
-    #[cold]
-    fn place_raw(&self, stream: &[u8], from: usize, values: &mut [Lanes; C]) {
+    /// Put in the tracks whose components are whole floats, which [`Self::unpack`] leaves out so that it need not ask.
+    pub fn place_raw(&self, stream: &[u8], from: usize, values: &mut [Lanes]) {
         for n in (0..4).filter(|n| self.raw >> n & 1 != 0) {
             let raw = bits::raw::<C>(stream, from + self.at[n] as usize);
             for (lanes, value) in values.iter_mut().zip(raw) {
@@ -141,7 +117,7 @@ impl Pack<3> {
     /// One sample of the four, whose bits begin at `from`.
     #[inline(always)]
     pub fn unpack<U: Unpack>(&self, clip: &Range<3>, stream: &[u8], from: usize) -> [Lanes; 3] {
-        self.restore(U::three(stream, self.first(from), self.bits), clip, stream, from)
+        self.restore(U::three(stream, self.first(from), self.bits), clip)
     }
 }
 
@@ -151,7 +127,7 @@ impl Pack<1> {
     pub fn unpack(&self, clip: &Range<1>, stream: &[u8], from: usize) -> [Lanes; 1] {
         let first = self.first(from);
         let ints = std::array::from_fn(|n| bits::packed::<1>(stream, first[n], u32::from(self.bits[n]))[0]);
-        self.restore([Lanes::from_ints(ints)], clip, stream, from)
+        self.restore([Lanes::from_ints(ints)], clip)
     }
 }
 

@@ -161,39 +161,52 @@ impl Work for Prepare<'_> {
             (own_formats, formats) = formats.split_at(slots);
             (own_ranges, ranges) = ranges.split_at(if has_ranges { slots * Sections::IN_SEGMENT } else { 0 });
             let own_formats = &own_formats[..part.tracks];
-            let mut own_ranges = own_ranges.chunks(4 * Sections::IN_SEGMENT);
-            for (formats, out) in own_formats.chunks(4).zip(own) {
-                // What fills up the last four has no bits.
-                let formats = formats.first_chunk().copied().unwrap_or_else(|| std::array::from_fn(|n| *formats.get(n).unwrap_or(&0)));
-                at += out.set(at, formats, raw_mark);
-                out.range = match own_ranges.next() {
-                    Some(ranges) => segment_range(ranges, formats, n == 0),
-                    None => Range::default(),
-                };
+            if n == 0 {
+                fill::<true>(own, at, own_formats, own_ranges, raw_mark);
+            } else {
+                fill::<false>(own, at, own_formats, own_ranges, raw_mark);
             }
         }
     }
 }
 
+/// How the tracks of one part are packed, from bit `at` of a sample on. `ranges` is empty where the clip is one segment.
+#[inline(always)]
+fn fill<const BY_COMPONENT: bool>(out: &mut [Pack<3>], mut at: u32, formats: &[u8], ranges: &[u8], raw_mark: u8) {
+    let mut ranges = ranges.chunks(4 * Sections::IN_SEGMENT);
+    for (formats, out) in formats.chunks(4).zip(out) {
+        let formats = four(formats);
+        at = out.set(at, formats, raw_mark);
+        out.range = ranges.next().map_or_else(Range::default, |ranges| segment_range::<BY_COMPONENT>(ranges, formats));
+    }
+}
+
+/// Up to four bytes, with zeros after them.
+#[inline(always)]
+fn four(bytes: &[u8]) -> [u8; 4] {
+    bytes.first_chunk().copied().unwrap_or_else(|| std::array::from_fn(|n| bytes.get(n).copied().unwrap_or(0)))
+}
+
 /// The range in a segment of up to four tracks: six bytes each, the least `x`, `y` and `z` and then the extents. They are
 /// stored one component of four tracks at a time, or one track at a time.
 #[inline(always)]
-fn segment_range(ranges: &[u8], formats: [u8; 4], by_component: bool) -> Range<3> {
-    let rows: [[u8; 4]; 6] = match (by_component, ranges.first_chunk::<24>()) {
-        (true, Some(all)) => std::array::from_fn(|row| std::array::from_fn(|n| all[row * 4 + n])),
-        (false, Some(all)) => std::array::from_fn(|row| std::array::from_fn(|n| all[n * 6 + row])),
-        (_, None) => std::array::from_fn(|row| std::array::from_fn(|n| *ranges.get(n * 6 + row).unwrap_or(&0))),
+fn segment_range<const BY_COMPONENT: bool>(ranges: &[u8], formats: [u8; 4]) -> Range<3> {
+    let rows: [Lanes; 6] = if BY_COMPONENT {
+        let rows = ranges.as_chunks().0.first_chunk().unwrap_or(&[[0; 4]; 6]);
+        std::array::from_fn(|n| Lanes::from_bytes(rows[n]))
+    } else {
+        let tracks = ranges.as_chunks::<6>().0;
+        std::array::from_fn(|row| Lanes::from_bytes(std::array::from_fn(|n| tracks.get(n).map_or(0, |track| track[row]))))
     };
     // A track that holds still in the segment has its value here instead, in two bytes a component.
     let still = Lanes::from_bytes(formats).is_zero();
     let value = |c: usize| {
-        let (high, low) = if by_component { (rows[c * 2], rows[c * 2 + 1]) } else { (rows[c * 2 + 1], rows[c * 2]) };
-        let whole = Lanes::from_ints(std::array::from_fn(|n| i32::from(u16::from_be_bytes([high[n], low[n]]))));
-        whole * Lanes::splat(1.0 / 65535.0)
+        let (high, low) = if BY_COMPONENT { (rows[c * 2], rows[c * 2 + 1]) } else { (rows[c * 2 + 1], rows[c * 2]) };
+        (high * Lanes::splat(256.0) + low) * Lanes::splat(1.0 / 65535.0)
     };
-    let byte = |row: [u8; 4]| Lanes::from_bytes(row) * Lanes::splat(1.0 / 255.0);
+    let byte = Lanes::splat(1.0 / 255.0);
     Range {
-        min: std::array::from_fn(|c| byte(rows[c]).or_where(still, value(c))),
-        extent: std::array::from_fn(|c| byte(rows[c + 3]).or_where(still, Lanes::default())),
+        min: std::array::from_fn(|c| (rows[c] * byte).or_where(still, value(c))),
+        extent: std::array::from_fn(|c| (rows[c + 3] * byte).or_where(still, Lanes::default())),
     }
 }

@@ -46,7 +46,14 @@ pub(crate) fn packed<const C: usize>(stream: &[u8], bit: usize, bits: u32) -> [i
     })
 }
 
-/// Consecutive whole floats.
-pub(crate) fn raw<const N: usize>(stream: &[u8], bit: usize) -> [f32; N] {
-    std::array::from_fn(|n| f32::from_bits((window(stream, bit + n * WHOLE as usize) >> WHOLE) as u32))
+/// Up to three consecutive whole floats.
+#[inline(always)]
+pub(crate) fn raw<const C: usize>(stream: &[u8], bit: usize) -> [f32; C] {
+    let byte = bit / 8;
+    let bytes = match stream.get(byte..).and_then(|rest| rest.first_chunk()) {
+        Some(bytes) => *bytes,
+        None => tail(stream, byte),
+    };
+    let floats = u128::from_be_bytes(bytes) << (bit % 8);
+    std::array::from_fn(|n| f32::from_bits((floats >> (96 - n * WHOLE as usize)) as u32))
 }

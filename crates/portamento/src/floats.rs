@@ -93,7 +93,7 @@ impl<'a> Floats<'a> {
             let bits = std::array::from_fn(|n| {
                 named.get(n).map_or(0, |named| rates.map_or(*named, |rates| rates[usize::from(*named)]))
             });
-            at += out.set(at, bits, bits::WHOLE as u8);
+            at = out.set(at, bits, bits::WHOLE as u8);
         }
     }
 }
@@ -238,6 +238,7 @@ impl Player<'_, '_> {
             let (stream, from) = timeline.stream(key);
             for ((pack, range), value) in packs.iter().zip(&clip.ranges).zip(values) {
                 [*value] = pack.unpack(range, stream, from);
+                pack.place_raw(stream, from, std::slice::from_mut(value));
             }
         });
         let alpha = Lanes::splat(span.alpha);

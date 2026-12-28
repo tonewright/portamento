@@ -1,8 +1,9 @@
 //! What AVX2 does better: a shift of its own for each component, and any bytes to any place.
 #![allow(unsafe_code)]
 
+use super::sse2::store;
 use super::{Lanes, Unpack, Work};
-use crate::bits::MOST;
+use crate::bits::{tail, MOST};
 use std::arch::x86_64::*;
 
 #[inline]
@@ -57,51 +58,45 @@ static MOVES: [Moves; 256] = {
 };
 
 impl Unpack for Avx2 {
+    // The functions here say `always`, as one that is called instead passes everything through memory.
     #[inline(always)]
     fn three(stream: &[u8], first: [usize; 4], bits: [u8; 4]) -> [Lanes; 3] {
-        // SAFETY: only `run` calls this.
-        unsafe { three(stream, first, bits) }
+        // SAFETY: only `run` names this type, so the processor has AVX2.
+        unsafe {
+            // Each component in the high bits of a lane of its own.
+            let track = |n: usize| {
+                let moves = &MOVES[usize::from(bits[n] % 32) * 8 + first[n] % 8];
+                let bytes = _mm_shuffle_epi8(sixteen(stream, first[n] / 8), load(&moves.bytes));
+                _mm_castsi128_ps(_mm_sllv_epi32(bytes, load_words(&moves.before)))
+            };
+            let (a, b, c, d) = (track(0), track(1), track(2), track(3));
+            let (ab, cd) = (_mm_unpacklo_ps(a, b), _mm_unpacklo_ps(c, d));
+            let (ab_high, cd_high) = (_mm_unpackhi_ps(a, b), _mm_unpackhi_ps(c, d));
+            // A shift by all 32 bits leaves nothing, as it should where there are none.
+            let after = _mm_sub_epi32(_mm_set1_epi32(32), _mm_cvtepu8_epi32(_mm_cvtsi32_si128(i32::from_le_bytes(bits))));
+            [_mm_movelh_ps(ab, cd), _mm_movehl_ps(cd, ab), _mm_movelh_ps(ab_high, cd_high)]
+                .map(|v| Lanes(store(_mm_cvtepi32_ps(_mm_srlv_epi32(_mm_castps_si128(v), after)))))
+        }
     }
 }
 
-#[inline]
-#[target_feature(enable = "avx2")]
-fn three(stream: &[u8], first: [usize; 4], bits: [u8; 4]) -> [Lanes; 3] {
-    // Each component in the high bits of a lane of its own.
-    let track = |n: usize| {
-        let moves = &MOVES[usize::from(bits[n] % 32) * 8 + first[n] % 8];
-        let bytes = _mm_shuffle_epi8(sixteen(stream, first[n] / 8), of(&moves.bytes));
-        _mm_castsi128_ps(_mm_sllv_epi32(bytes, of_words(&moves.before)))
-    };
-    let (a, b, c, d) = (track(0), track(1), track(2), track(3));
-    let (ab, cd) = (_mm_unpacklo_ps(a, b), _mm_unpacklo_ps(c, d));
-    let (ab_high, cd_high) = (_mm_unpackhi_ps(a, b), _mm_unpackhi_ps(c, d));
-    // A shift by all 32 bits leaves nothing, as it should where there are none.
-    let after = _mm_sub_epi32(_mm_set1_epi32(32), _mm_cvtepu8_epi32(_mm_cvtsi32_si128(i32::from_le_bytes(bits))));
-    let ints = |v| _mm_cvtepi32_ps(_mm_srlv_epi32(_mm_castps_si128(v), after));
-    [_mm_movelh_ps(ab, cd), _mm_movehl_ps(cd, ab), _mm_movelh_ps(ab_high, cd_high)].map(|v| Lanes(super::sse2::store(ints(v))))
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn of(bytes: &[u8; 16]) -> __m128i {
-    // SAFETY: the reference is to 16 bytes, and they can lie anywhere.
+#[inline(always)]
+fn load(bytes: &[u8; 16]) -> __m128i {
+    // SAFETY: the reference is to 16 bytes, which can lie anywhere, and x86-64 has SSE2.
     unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) }
 }
 
-#[inline]
-#[target_feature(enable = "avx2")]
-fn of_words(words: &[u32; 4]) -> __m128i {
-    // SAFETY: the reference is to 16 bytes, and they can lie anywhere.
+#[inline(always)]
+fn load_words(words: &[u32; 4]) -> __m128i {
+    // SAFETY: the reference is to 16 bytes, which can lie anywhere, and x86-64 has SSE2.
     unsafe { _mm_loadu_si128(words.as_ptr().cast()) }
 }
 
 /// The stream's 16 bytes from `at` on, with zeros past its end.
-#[inline]
-#[target_feature(enable = "avx2")]
+#[inline(always)]
 fn sixteen(stream: &[u8], at: usize) -> __m128i {
     match stream.get(at..).and_then(|rest| rest.first_chunk()) {
-        Some(bytes) => of(bytes),
-        None => of(&crate::bits::tail(stream, at)),
+        Some(bytes) => load(bytes),
+        None => load(&tail(stream, at)),
     }
 }
