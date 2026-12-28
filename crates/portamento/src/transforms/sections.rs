@@ -3,6 +3,7 @@
 use crate::bits;
 use crate::bytes::Bytes;
 use crate::header::Flags;
+use crate::lanes::Lanes;
 use crate::packed::{Pack, Range};
 use crate::timeline::Timeline;
 use crate::Error;
@@ -164,19 +165,24 @@ impl Pack<3> {
     /// The range in a segment of up to four tracks: six bytes each, the least `x`, `y` and `z` and then the extents.
     /// They are stored one component of four tracks at a time, or one track at a time.
     fn set_ranges(&mut self, ranges: &[u8], formats: &[u8], by_component: bool) {
-        for (n, bits) in formats.iter().enumerate() {
-            let byte = |i: usize| f32::from(if by_component { ranges[i * 4 + n] } else { ranges[n * 6 + i] });
+        let mut rows = [[0; 4]; 6];
+        if by_component {
+            rows.iter_mut().zip(ranges.chunks_exact(4)).for_each(|(row, bytes)| row.copy_from_slice(bytes));
+        } else {
+            for (n, track) in ranges.chunks_exact(6).enumerate() {
+                rows.iter_mut().zip(track).for_each(|(row, byte)| row[n] = *byte);
+            }
+        }
+        let byte = Lanes::splat(1.0 / 255.0);
+        let [a, b, c, d, e, f] = rows.map(|row| Lanes::from_bytes(row) * byte);
+        self.range = Range { min: [a, b, c], extent: [d, e, f] };
+        // A track that holds still in the segment has its value here, in two bytes a component.
+        for (n, _) in formats.iter().enumerate().filter(|(_, bits)| **bits == 0) {
             for c in 0..3 {
-                // A track that holds still in the segment has its value here, in two bytes a component.
-                let (min, extent) = if *bits != 0 {
-                    (byte(c) * (1.0 / 255.0), byte(c + 3) * (1.0 / 255.0))
-                } else if by_component {
-                    ((byte(c * 2) * 256.0 + byte(c * 2 + 1)) * (1.0 / 65535.0), 0.0)
-                } else {
-                    ((byte(c * 2 + 1) * 256.0 + byte(c * 2)) * (1.0 / 65535.0), 0.0)
-                };
-                self.range.min[c].0[n] = min;
-                self.range.extent[c].0[n] = extent;
+                let (one, two) = (rows[c * 2][n], rows[c * 2 + 1][n]);
+                let value = if by_component { u16::from_be_bytes([one, two]) } else { u16::from_le_bytes([one, two]) };
+                self.range.min[c].0[n] = f32::from(value) * (1.0 / 65535.0);
+                self.range.extent[c].0[n] = 0.0;
             }
         }
     }

@@ -2,7 +2,7 @@
 
 use crate::bits;
 use crate::bytes::floats;
-use crate::lanes::Lanes;
+use crate::lanes::{Lanes, Unpack};
 
 /// Four vectors, each component in a lane of its own.
 pub(crate) type Four = [Lanes; 4];
@@ -44,10 +44,8 @@ impl Range<3> {
     /// Up to four tracks of `x`, `y` and `z` least values, then extents, one component of all tracks at a time.
     pub fn of_components(bytes: &[u8]) -> Self {
         let mut range = Self::default();
-        let tracks = bytes.len() / 24;
-        for (n, value) in floats(bytes).enumerate() {
-            let part = if n < tracks * 3 { &mut range.min } else { &mut range.extent };
-            part[n / tracks % 3].0[n % tracks] = value;
+        for (row, lanes) in bytes.chunks_exact(bytes.len() / 6).zip(range.min.iter_mut().chain(&mut range.extent)) {
+            *lanes = row_of(row);
         }
         range
     }
@@ -55,12 +53,25 @@ impl Range<3> {
     /// The same, one track at a time.
     pub fn of_tracks(bytes: &[u8]) -> Self {
         let mut range = Self::default();
-        for (n, value) in floats(bytes).enumerate() {
-            let part = if n % 6 < 3 { &mut range.min } else { &mut range.extent };
-            part[n % 3].0[n / 6] = value;
+        for (n, track) in bytes.chunks_exact(24).enumerate() {
+            let mut values = floats(track);
+            for (lanes, value) in range.min.iter_mut().chain(&mut range.extent).zip(&mut values) {
+                lanes.0[n] = value;
+            }
         }
         range
     }
+}
+
+/// Up to four floats.
+#[inline(always)]
+pub(crate) fn row_of(bytes: &[u8]) -> Lanes {
+    if let Some(all) = bytes.first_chunk() {
+        return Lanes::from_file(all);
+    }
+    let mut lanes = Lanes::default();
+    lanes.0.iter_mut().zip(floats(bytes)).for_each(|(lane, value)| *lane = value);
+    lanes
 }
 
 impl<const C: usize> Range<C> {
@@ -95,13 +106,15 @@ impl<const C: usize> Pack<C> {
         C as u32 * u32::from(bits)
     }
 
-    /// One sample of the four, whose bits begin at `from`.
+    /// The first bit of each track in a sample whose bits begin at `from`.
     #[inline(always)]
-    pub fn unpack(&self, clip: &Range<C>, stream: &[u8], from: usize) -> [Lanes; C] {
-        let packed: [[i32; C]; 4] = std::array::from_fn(|n| bits::packed(stream, from + self.at[n] as usize, u32::from(self.bits[n])));
-        let values =
-            std::array::from_fn(|c| Lanes::from_ints([packed[0][c], packed[1][c], packed[2][c], packed[3][c]]) * self.scale);
-        let mut values = clip.restore(self.range.restore(values));
+    fn first(&self, from: usize) -> [usize; 4] {
+        std::array::from_fn(|n| from + self.at[n] as usize)
+    }
+
+    #[inline(always)]
+    fn restore(&self, ints: [Lanes; C], clip: &Range<C>, stream: &[u8], from: usize) -> [Lanes; C] {
+        let mut values = clip.restore(self.range.restore(ints.map(|ints| ints * self.scale)));
         if self.raw != 0 {
             self.place_raw(stream, from, &mut values);
         }
@@ -116,6 +129,24 @@ impl<const C: usize> Pack<C> {
                 lanes.0[n] = value;
             }
         }
+    }
+}
+
+impl Pack<3> {
+    /// One sample of the four, whose bits begin at `from`.
+    #[inline(always)]
+    pub fn unpack<U: Unpack>(&self, clip: &Range<3>, stream: &[u8], from: usize) -> [Lanes; 3] {
+        self.restore(U::three(stream, self.first(from), self.bits), clip, stream, from)
+    }
+}
+
+impl Pack<1> {
+    /// One sample of the four, whose bits begin at `from`.
+    #[inline(always)]
+    pub fn unpack(&self, clip: &Range<1>, stream: &[u8], from: usize) -> [Lanes; 1] {
+        let first = self.first(from);
+        let ints = std::array::from_fn(|n| bits::packed::<1>(stream, first[n], u32::from(self.bits[n]))[0]);
+        self.restore([Lanes::from_ints(ints)], clip, stream, from)
     }
 }
 

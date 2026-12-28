@@ -1,5 +1,4 @@
 //! Animations compressed with the Animation Compression Library (ACL), decoded.
-#![forbid(unsafe_code)]
 
 mod bits;
 mod bytes;

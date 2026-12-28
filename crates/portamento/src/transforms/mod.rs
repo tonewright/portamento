@@ -5,8 +5,8 @@ mod sections;
 
 pub use player::Player;
 
-use crate::bytes::{floats, Bytes};
-use crate::packed::{with_w, Range};
+use crate::bytes::Bytes;
+use crate::packed::{row_of, with_w, Range};
 use crate::timeline::{Layout, Timeline};
 use crate::{Database, Error, Header, Kind};
 use crate::lanes::Lanes;
@@ -95,9 +95,10 @@ impl<'a> Transforms<'a> {
         let mut still = vec![at_rest; header.tracks];
         let mut moving = Vec::with_capacity(fields.moving.iter().sum::<usize>().min(header.tracks * parts));
         let mut constants = Constants { rest: source.from(fields.constants)?.0, rotations };
+        let mut constant = Vec::new();
         for (part, kinds) in kinds.chunks_exact(words * 4).enumerate() {
             let before = moving.len();
-            let mut constant = Vec::new();
+            constant.clear();
             for (n, word) in kinds.chunks_exact(4).enumerate() {
                 let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
                 // The low bit of each pair says constant, and the high one moving.
@@ -169,21 +170,23 @@ impl Constants<'_> {
     fn place(&mut self, part: usize, tracks: &[u32], out: &mut [Transform]) -> Result<(), Error> {
         if part > 0 {
             let values = self.take(tracks.len() * 12)?;
-            for (track, value) in tracks.iter().zip(values.chunks_exact(12)) {
+            for (track, value) in tracks.iter().zip(values.as_chunks::<12>().0) {
                 let out = &mut out[*track as usize];
                 let to = if part == 1 { &mut out.translation } else { &mut out.scale };
-                to.iter_mut().zip(floats(value)).for_each(|(to, value)| *to = value);
+                let [x, y, z] = [0, 4, 8].map(|n| f32::from_le_bytes([value[n], value[n + 1], value[n + 2], value[n + 3]]));
+                *to = [x, y, z];
             }
             return Ok(());
         }
         let whole = self.rotations == Rotations::Whole;
         let values = self.take(tracks.len() * if whole { 16 } else { 12 })?;
         for (tracks, values) in tracks.chunks(4).zip(values.chunks(if whole { 64 } else { 48 })) {
+            // Whole ones are stored one after another, and the rest one component of up to four at a time.
             let mut four = [Lanes::default(); 4];
-            for (n, value) in floats(values).enumerate() {
-                // Whole ones are stored one after another, and the rest one component of up to four at a time.
-                let (component, lane) = if whole { (n % 4, n / 4) } else { (n / tracks.len(), n % tracks.len()) };
-                four[component].0[lane] = value;
+            let row = if whole { 16 } else { tracks.len() * 4 };
+            four.iter_mut().zip(values.chunks_exact(row)).for_each(|(lanes, row)| *lanes = row_of(row));
+            if whole {
+                four = Lanes::transposed(four).map(Lanes);
             }
             if !whole {
                 four = with_w([four[0], four[1], four[2]]);

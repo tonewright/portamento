@@ -117,6 +117,13 @@ fn time(mode: &str, clips: &[pack::Clip], passes: usize) {
         .map(|_| {
             bones = 0;
             let from = Instant::now();
+            if mode == "read" {
+                for clip in clips {
+                    let database = database(clip);
+                    let Ok(clip) = Clip::read(clip, database.as_ref()) else { continue };
+                    bones += std::hint::black_box(&clip).sizes().0;
+                }
+            }
             if mode == "open" {
                 for clip in clips {
                     let database = database(clip);
@@ -126,7 +133,7 @@ fn time(mode: &str, clips: &[pack::Clip], passes: usize) {
                     bones += tracks;
                 }
             }
-            for (clip, player) in players.iter_mut().filter(|_| mode != "open") {
+            for (clip, player) in players.iter_mut().filter(|_| mode != "open" && mode != "read") {
                 let (tracks, floats) = clip.sizes();
                 let (out, values) = (&mut out[..tracks], &mut values[..floats]);
                 let header = clip.header();

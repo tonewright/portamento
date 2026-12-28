@@ -1,0 +1,37 @@
+use std::array::from_fn;
+
+macro_rules! binary {
+    ($($name:ident $op:tt),*) => {$(
+        #[inline(always)]
+        pub fn $name(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+            from_fn(|n| a[n] $op b[n])
+        }
+    )*};
+}
+binary!(add +, sub -, mul *, div /);
+
+macro_rules! bitwise {
+    ($($name:ident $op:expr),*) => {$(
+        #[inline(always)]
+        pub fn $name(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+            let op: fn(u32, u32) -> u32 = $op;
+            from_fn(|n| f32::from_bits(op(a[n].to_bits(), b[n].to_bits())))
+        }
+    )*};
+}
+bitwise!(and |a, b| a & b, xor |a, b| a ^ b, and_not |a, b| a & !b);
+
+#[inline(always)]
+pub fn sqrt(a: [f32; 4]) -> [f32; 4] {
+    a.map(f32::sqrt)
+}
+
+#[inline(always)]
+pub fn from_ints(ints: [i32; 4]) -> [f32; 4] {
+    ints.map(|n| n as f32)
+}
+
+#[inline(always)]
+pub fn transposed(rows: [[f32; 4]; 4]) -> [[f32; 4]; 4] {
+    from_fn(|n| rows.map(|row| row[n]))
+}

@@ -12,18 +12,19 @@ fn window(stream: &[u8], bit: usize) -> u64 {
     let byte = bit / 8;
     let word = match stream.get(byte..).and_then(|rest| rest.first_chunk::<8>()) {
         Some(word) => u64::from_be_bytes(*word),
-        None => tail(stream, byte),
+        None => u64::from_be_bytes(tail(stream, byte)),
     };
     word << (bit % 8)
 }
 
+/// The stream's bytes from `byte` on, with zeros past its end.
 #[cold]
-fn tail(stream: &[u8], byte: usize) -> u64 {
-    let mut word = [0; 8];
+pub(crate) fn tail<const N: usize>(stream: &[u8], byte: usize) -> [u8; N] {
+    let mut bytes = [0; N];
     let rest = stream.get(byte..).unwrap_or_default();
-    let have = rest.len().min(8);
-    word[..have].copy_from_slice(&rest[..have]);
-    u64::from_be_bytes(word)
+    let have = rest.len().min(N);
+    bytes[..have].copy_from_slice(&rest[..have]);
+    bytes
 }
 
 /// The high `bits` of a window, for any count up to 63. Shifting twice keeps a count of zero from overflowing.
