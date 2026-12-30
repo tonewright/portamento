@@ -2,6 +2,9 @@
 
 You need Rust, installed with rustup, and no game: the tests have clips of their own. Read [the rules](CLAUDE.md) first.
 
+For a decoding problem, describe the clip format, duration and failing frame. Include the revision,
+platform, call and expected result. Use a clip you made yourself.
+
 ## Checks
 
 Before you open a pull request, run all four:
